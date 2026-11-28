@@ -71,6 +71,17 @@ npm run test:editing-e2e  # 실제 브라우저의 손그림 편집 흐름 검�
 npm run test:ink-tools-e2e # 빠른 도구·마커 가독성·모바일 검증
 ```
 
+## AI 비서에서 마인드맵 만들기 (MCP)
+
+`/api/mcp`는 MCP(Streamable HTTP) 서버예요. 배포 주소 기준 `https://mmap-psi.vercel.app/api/mcp`를 커넥터로 추가하면
+AI 비서가 "마인드맵으로 정리해줘" 같은 부탁에 `create_mindmap` 도구를 써요. 로그인·토큰은 필요 없어요.
+
+- 입력: `outline`(마크다운 개요: `# 중심 주제` → `- 가지` → 공백 2칸 들여쓰기 `  - 세부`), 선택 `title`, `source_url`, `layout`
+- 출력: 맵을 담은 공유 링크(`/#m=…`). 열면 그 브라우저의 작업공간에 사본으로 추가돼요.
+- 유튜브 주소를 `source_url`로 주면 `[03:15] …`처럼 타임스탬프로 시작하는 노드에 그 시점 링크가 붙어요.
+- 서버는 아무것도 저장하지 않아요. 개요는 편집기의 아웃라인 붙여넣기와 같은 파서로 변환돼요(`src/lib/mindmapLink.ts`).
+- 최대 개요 20,000자 · 노드 200개. 테스트: `npm run test:mcp`
+
 ## 단축키
 
 | 키 | 동작 |
