@@ -28,6 +28,11 @@ import {
 import { renderInlineMarkdown } from "@/lib/inlineMarkdown";
 import { sanitizeHref } from "@/lib/share";
 import { buzanWordPad } from "@/lib/buzanBranch";
+import {
+  compactLabelSize,
+  compactNodeColor,
+  compactTintAlpha,
+} from "@/lib/compactStyle";
 import { subtreeDrag } from "@/lib/dragState";
 import { useMindMapStore } from "@/store/mindMapStore";
 import type { MindMapNodeData } from "@/types/mindmap";
@@ -82,11 +87,9 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
   const quickBarVisible =
     quickBarEligible && !dragging && !d._suppressMenu;
   const [swatchesOpen, setSwatchesOpen] = useState(false);
-  // Label size depends on the node's depth (per-level sizing).
-  const labelSize = fontSizeForDepth(levelFontSizes, d._depth ?? 0);
-
+  const depth = d._depth ?? 0;
+  const flow = d._flow ?? "right";
   const typeConf = NODE_TYPE_CONFIG[d.type] ?? NODE_TYPE_CONFIG.idea;
-  const color = d.color ?? d._autoColor ?? typeConf.color;
   const isRoot = d.isRoot || d.type === "root";
   // "plain" nodes show only the user's text — no type icon/label or color rail.
   const isPlain = d.type === "plain" && !isRoot;
@@ -94,9 +97,18 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
 
   // Visual style (workspace-wide). Unknown ids (e.g. from an older or newer
   // stored workspace) fall back to card.
-  const KNOWN_STYLES = ["card", "soft", "outline", "line", "pill", "sticky", "neon"];
+  const KNOWN_STYLES = ["card", "soft", "outline", "line", "pill", "sticky", "neon", "compact"];
   const requestedStyle = d.style ?? nodeStyle;
   const style = KNOWN_STYLES.includes(requestedStyle) ? requestedStyle : "card";
+  const isCompact = style === "compact";
+  // Label size depends on the node's depth (per-level sizing).
+  const levelSize = fontSizeForDepth(levelFontSizes, depth);
+  const labelSize = isCompact ? compactLabelSize(levelSize, depth) : levelSize;
+  // Compact maps colour by branch even where a template stored the type's
+  // default colour; a colour the user actually picked still wins.
+  const color = isCompact
+    ? compactNodeColor(d, d._autoColor)
+    : (d.color ?? d._autoColor ?? typeConf.color);
   const isLine = style === "line";
   const isOutline = style === "outline";
   const isPill = style === "pill";
@@ -104,7 +116,11 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
   const isNeon = style === "neon";
   // The type header (icon + label) is hidden for plain and root nodes, and on
   // capsule/post-it styles where a type chip fights the shape's silhouette.
-  const hideTypeHeader = isPlain || isRoot || isPill || isSticky || isLine;
+  const hideTypeHeader =
+    isPlain || isRoot || isPill || isSticky || isLine || isCompact;
+  // Compact keeps a node to one line: status and progress ride inline, the
+  // rest (type, description, tags) lives in the inspector.
+  const inlineMeta = isLine || isCompact;
   // Buzan mode: "line" words over organic branches. The branch stroke itself
   // (drawn by the edge) runs under the word, so the node draws no underline —
   // it only reserves room so the word sits right on top of the stroke.
@@ -281,8 +297,18 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
     isNeon &&
       (selected
         ? `rounded-2xl border-2 bg-surface-raised ${SEL}`
-        : "rounded-2xl border-2 bg-surface-raised")
+        : "rounded-2xl border-2 bg-surface-raised"),
+    // Compact: a tinted pill, no border; the tint is painted inline below.
+    isCompact &&
+      cn(
+        isRoot ? "rounded-[12px]" : "rounded-[9px]",
+        "border-0 hover:brightness-[0.97] dark:hover:brightness-110",
+        selected
+          ? "ring-2 ring-brand/45 ring-offset-1 ring-offset-surface-base"
+          : "",
+      )
   );
+  const compactTint = hexToRgba(color, compactTintAlpha(depth));
 
   return (
     <div
@@ -292,9 +318,22 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
       onPointerCancel={onPointerUpCancel}
       onPointerLeave={onPointerLeave}
       style={{
-        // Line words hug their text (Buzan: the line is as long as the word).
-        width: isLine ? undefined : NODE_WIDTH,
-        minHeight: isLine ? (isRoot ? 64 : undefined) : NODE_HEIGHT,
+        // Line words and compact pills hug their text.
+        width: isLine || isCompact ? undefined : NODE_WIDTH,
+        minHeight: isCompact
+          ? undefined
+          : isLine
+            ? isRoot
+              ? 64
+              : undefined
+            : NODE_HEIGHT,
+        // Opaque base under the tint so branches never show through.
+        ...(isCompact
+          ? {
+              background: `linear-gradient(${compactTint}, ${compactTint}), rgb(var(--surface-raised))`,
+              boxShadow: `inset 0 0 0 1px ${hexToRgba(color, isRoot ? 0.32 : 0.16)}`,
+            }
+          : {}),
         borderColor:
           isOutline || isLine || isNeon || (isPrimaryBranch && style === "card")
             ? color
@@ -308,10 +347,14 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
           (isRoot
             ? "w-max min-w-[150px] max-w-[300px]"
             : "w-max min-w-[64px] max-w-[260px]"),
+        isCompact &&
+          (isRoot
+            ? "w-max min-w-[72px] max-w-[320px]"
+            : "w-max min-w-[40px] max-w-[300px]"),
         // Root node centers its text vertically → make it a flex column so the
         // content wrapper can stretch to the node's min-height.
         isRoot && "flex flex-col",
-        isRoot && !selected && "shadow-float",
+        isRoot && !selected && !isCompact && "shadow-float",
         chrome,
         // Presentation spotlight: fade every node except the current one.
         d._dimmed && "opacity-35 transition-opacity duration-300",
@@ -443,7 +486,7 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
       </NodeToolbar>
 
       {/* Root gradient sheen (skipped on the borderless line style) */}
-      {isRoot && (
+      {isRoot && !isCompact && (
         <div
           className={cn(
             "pointer-events-none absolute inset-0 opacity-90",
@@ -515,7 +558,8 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
           // Root: fill the node height and center its label both axes.
           isRoot &&
             "flex flex-1 flex-col items-center justify-center text-center",
-          isLine && isRoot && "px-6"
+          isLine && isRoot && "px-6",
+          isCompact && (isRoot ? "!px-4 !py-2" : "!px-3 !py-[5px]")
         )}
         style={
           buzanWord
@@ -524,7 +568,7 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
         }
       >
         {/* Header: icon + type + status (root/plain hide the type label) */}
-        {(!hideTypeHeader || (statusConf && !isLine)) && (
+        {(!hideTypeHeader || (statusConf && !inlineMeta)) && (
           <div className="flex items-center gap-1.5 mb-1.5">
             {!hideTypeHeader && (
               <>
@@ -595,7 +639,8 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
             style={{ fontSize: labelSize }}
             className={cn(
               "nodrag w-full resize-none rounded-lg border border-brand/50 bg-surface-base px-2 py-1 font-medium text-ink placeholder:text-ink-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink-soft",
-              isRoot && "text-center"
+              isRoot && "text-center",
+              isCompact && "min-w-[180px]"
             )}
           />
         ) : (
@@ -603,16 +648,22 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
             style={{ fontSize: labelSize }}
             className={cn(
               "leading-snug break-words",
-              isRoot
-                ? "font-bold tracking-[-0.01em]"
-                : isPrimaryBranch
-                  ? "font-semibold"
-                  : "font-medium",
+              isCompact
+                ? isRoot
+                  ? "font-semibold tracking-[-0.01em]"
+                  : isPrimaryBranch
+                    ? "font-medium"
+                    : "font-normal"
+                : isRoot
+                  ? "font-bold tracking-[-0.01em]"
+                  : isPrimaryBranch
+                    ? "font-semibold"
+                    : "font-medium",
               isRoot && "w-full text-center",
               d.label ? "text-ink" : "text-ink-faint font-normal italic"
             )}
           >
-            {isLine && statusConf && (
+            {inlineMeta && statusConf && (
               <span
                 aria-label={statusConf.label}
                 title={statusConf.label}
@@ -622,17 +673,47 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
             )}
             {d.emoji && <span className="mr-1">{d.emoji}</span>}
             {d.label ? renderInlineMarkdown(d.label) : "내용 입력…"}
+            {isCompact && checklistTotal > 0 && (
+              <span className="mf-num ml-1.5 text-[0.85em] font-medium text-ink-faint">
+                {checklistDone}/{checklistTotal}
+              </span>
+            )}
+            {isCompact && safeLink && (
+              <a
+                href={safeLink}
+                target="_blank"
+                rel="noreferrer"
+                aria-label="링크 열기"
+                onClick={(e) => e.stopPropagation()}
+                className="nodrag ml-1 inline-flex -translate-y-px align-middle text-ink-faint hover:text-brand"
+              >
+                <ExternalLink size={11} />
+              </a>
+            )}
+            {isCompact && (d.linkedDocId || d.backDocId) && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (d.linkedDocId) openLinkedDoc(d.linkedDocId);
+                  else openLinkedDoc(d.backDocId!, d.backNodeId);
+                }}
+                aria-label={d.linkedDocId ? "맵 열기" : "상위 맵"}
+                className="nodrag ml-1 inline-flex -translate-y-px align-middle text-brand"
+              >
+                {d.linkedDocId ? <MapIcon size={11} /> : <CornerUpLeft size={11} />}
+              </button>
+            )}
           </div>
         )}
 
-        {d.description && !isEditing && (
+        {!isCompact && d.description && !isEditing && (
           <p className="mt-1 text-[11px] leading-snug text-ink-soft line-clamp-2">
             {d.description}
           </p>
         )}
 
         {/* Cross-map navigation chips */}
-        {(d.linkedDocId || d.backDocId) && (
+        {!isCompact && (d.linkedDocId || d.backDocId) && (
           <div className="mt-2 hidden flex-wrap gap-1.5 md:flex">
             {d.linkedDocId && (
               <button
@@ -660,7 +741,7 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
         )}
 
         {/* Checklist progress (tasks) */}
-        {checklistTotal > 0 && (
+        {!isCompact && checklistTotal > 0 && (
           <div className="mt-2">
             <div className="mb-1 flex items-center justify-between text-[10.5px] text-ink-faint">
               <span>체크리스트</span>
@@ -681,7 +762,7 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
         )}
 
         {/* Tags */}
-        {d.tags && d.tags.length > 0 && (
+        {!isCompact && d.tags && d.tags.length > 0 && (
           <div className="mt-2 flex flex-wrap gap-1">
             {d.tags.slice(0, 4).map((tag) => (
               <span
@@ -696,7 +777,7 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
 
         {/* Footer: link. The href is clamped to safe schemes so a link opened
             from an untrusted share/import can't smuggle a javascript: URL. */}
-        {safeLink && (
+        {!isCompact && safeLink && (
           <div className="mt-2 hidden items-center gap-2 text-[10px] text-ink-faint md:flex">
             <a
               href={safeLink}
@@ -715,7 +796,58 @@ function MindMapNodeComponent({ id, data, selected, dragging }: NodeProps) {
           map. Expanded nodes show only a faint chevron (brightens on hover);
           collapsed nodes keep it clearly visible so hidden branches can be
           re-opened. No border/background/shadow by default. */}
-      {childCount > 0 && (
+      {childCount > 0 && isCompact && (
+        // Compact: a small dot on the right edge, where the branches leave.
+        // Always shown (phones too): folding is how a big compact map is read.
+        // Collapsed, it fills with the branch colour and counts what's hidden.
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleCollapse(id);
+          }}
+          aria-label={d.collapsed ? `펼치기 (${childCount}개)` : "접기"}
+          className={cn(
+            "nodrag mf-node-affordance absolute z-10 flex items-center justify-center rounded-full transition-[opacity,transform] duration-150",
+            flow === "left"
+              ? "-left-[9px] top-1/2 -translate-y-1/2"
+              : flow === "down"
+                ? "-bottom-[9px] left-1/2 -translate-x-1/2"
+                : flow === "up"
+                  ? "-top-[9px] left-1/2 -translate-x-1/2"
+                  : "-right-[9px] top-1/2 -translate-y-1/2",
+            // Larger invisible hit area for fingers.
+            "before:absolute before:-inset-2.5 before:content-['']",
+            d.collapsed
+              ? "h-[18px] min-w-[18px] px-1 text-[10px] font-semibold leading-none text-white shadow-sm hover:scale-110"
+              : "h-[14px] w-[14px] border bg-surface-raised text-ink-faint opacity-70 hover:scale-110 hover:opacity-100 group-hover:opacity-100"
+          )}
+          style={
+            d.collapsed
+              ? { background: color }
+              : { borderColor: hexToRgba(color, 0.45) }
+          }
+        >
+          {d.collapsed ? (
+            <span className="mf-num">{childCount}</span>
+          ) : (
+            // Points back at the node: "fold these in".
+            <ChevronRight
+              size={9}
+              strokeWidth={2.5}
+              className={
+                flow === "left"
+                  ? ""
+                  : flow === "down"
+                    ? "-rotate-90"
+                    : flow === "up"
+                      ? "rotate-90"
+                      : "rotate-180"
+              }
+            />
+          )}
+        </button>
+      )}
+      {childCount > 0 && !isCompact && (
         <button
           onClick={(e) => {
             e.stopPropagation();

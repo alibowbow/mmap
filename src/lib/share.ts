@@ -76,6 +76,8 @@ const NODE_STYLES = [
   "pill",
   "sticky",
   "neon",
+  // Append only: links store the index.
+  "compact",
 ] as const;
 
 // Drop any "__proto__" key while parsing. JSON.parse doesn't pollute the
@@ -134,6 +136,7 @@ function sanitizeNodeForShare(n: MindMapNode): MindMapNode {
     _depth,
     _dimmed,
     _autoColor,
+    _flow,
     searchMatch: _searchMatch,
     hidden: _hidden,
     link,
@@ -145,6 +148,7 @@ function sanitizeNodeForShare(n: MindMapNode): MindMapNode {
   void _depth;
   void _dimmed;
   void _autoColor;
+  void _flow;
   void _searchMatch;
   void _hidden;
   const safeLink = sanitizeHref(link);

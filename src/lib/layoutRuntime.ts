@@ -83,6 +83,9 @@ export class LayoutRuntime {
   private measurementPasses = 0;
   private preserveInitialPositions = true;
   private cameraVersion = 0;
+  // One full re-layout once node sizes have settled (see packAfterMeasurement).
+  private packPending = false;
+  private packTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(
     private get: () => MindMapState,
     private set: (patch: Partial<MindMapState>) => void,
@@ -356,7 +359,37 @@ export class LayoutRuntime {
     };
     this.queue({ changedNodeIds: changed, routingOnly: true });
   }
+  // A change that shrinks every node (switching to the compact style, or a
+  // map arriving with positions laid out for bigger boxes) leaves the old
+  // gaps behind: an incremental pass only resolves overlaps. Re-pack the whole
+  // tree once, after React Flow has measured the new sizes. Size reports come
+  // in batches, so wait until they go quiet; fall back if none arrive.
+  packAfterMeasurement() {
+    this.packPending = true;
+    this.schedulePack(700);
+  }
+  private schedulePack(delay: number) {
+    if (this.packTimer) clearTimeout(this.packTimer);
+    this.packTimer = setTimeout(() => {
+      this.packTimer = null;
+      if (!this.packPending) return;
+      this.packPending = false;
+      const s = this.get();
+      if (!s.activeDocumentId || s.editingNodeId || this.isDragging) return;
+      this.begin("layout");
+      this.queue({
+        strategy: "full",
+        mode: s.activeLayoutMode,
+        routingOnly: false,
+      });
+    }, delay);
+  }
   dimensionsChanged() {
+    if (this.packPending) {
+      this.schedulePack(180);
+      this.queue({ routingOnly: true });
+      return;
+    }
     if (this.kind === "view" || this.preserveInitialPositions) {
       this.queue({ routingOnly: true });
       return;

@@ -31,6 +31,7 @@ import { MindMapNode } from "@/components/canvas/MindMapNode";
 import { RelationEdge } from "@/components/canvas/RelationEdge";
 import { cn } from "@/lib/cn";
 import { BRANCH_AUTO_PALETTE, NODE_TYPE_CONFIG } from "@/lib/constants";
+import { compactNodeColor } from "@/lib/compactStyle";
 import { subtreeDrag as armedDrag } from "@/lib/dragState";
 import {
   computeDepths,
@@ -72,6 +73,7 @@ function CanvasInner() {
   const canvasBg = useMindMapStore((s) => s.canvasBg);
   const activeLayoutMode = useMindMapStore((s) => s.activeLayoutMode);
   const rainbowBranches = useMindMapStore((s) => s.rainbowBranches);
+  const compactNodes = useMindMapStore((s) => s.nodeStyle === "compact");
   const focusModeNodeId = useMindMapStore((s) => s.focusModeNodeId);
   const exitFocusMode = useMindMapStore((s) => s.exitFocusMode);
   const relations = useMindMapStore((s) => s.relations);
@@ -206,10 +208,13 @@ function CanvasInner() {
     const colorOf = new Map(
       nodes.map((n) => [
         n.id,
-        n.data.color ??
-          autoColorOf.get(n.id) ??
-          NODE_TYPE_CONFIG[n.data.type]?.color ??
-          "#94a3b8",
+        // Same rule as the compact node itself, so a branch and its pill match.
+        compactNodes
+          ? compactNodeColor(n.data, autoColorOf.get(n.id))
+          : (n.data.color ??
+            autoColorOf.get(n.id) ??
+            NODE_TYPE_CONFIG[n.data.type]?.color ??
+            "#94a3b8"),
       ]),
     );
     // Focus mode: only the focused subtree stays visible.
@@ -233,6 +238,19 @@ function CanvasInner() {
       hidden.has(id) ||
       (revealed ? !revealed.has(id) : false) ||
       (focusSet ? !focusSet.has(id) : false);
+    // Which way each node's children grow: the way it sits from its own
+    // parent (trees keep heading outward). Compact maps put the fold dot there.
+    const flowOf = (n: (typeof nodes)[number]): MindMapNodeData["_flow"] => {
+      const parent = n.data.parentId ? posMap.get(n.data.parentId) : undefined;
+      if (!parent) return activeLayoutMode === "vertical" ? "down" : "right";
+      const dx = n.position.x - parent.x,
+        dy = n.position.y - parent.y;
+      const vertical =
+        activeLayoutMode === "vertical" ||
+        (activeLayoutMode === "radial" && Math.abs(dy) > Math.abs(dx));
+      if (vertical) return dy < 0 ? "up" : "down";
+      return dx < 0 ? "left" : "right";
+    };
     const nextData = new Map<
       string,
       { raw: MindMapNodeData; data: MindMapNodeData }
@@ -242,12 +260,14 @@ function CanvasInner() {
         depth = depths.get(n.id) ?? 0,
         count = childCounts.get(n.id) ?? 0,
         dimmed = presentationMode && currentId !== null && n.id !== currentId,
-        autoColor = autoColorOf.get(n.id);
+        autoColor = autoColorOf.get(n.id),
+        flow = flowOf(n);
       const data =
         prev?.raw === n.data &&
         prev.data._depth === depth &&
         prev.data._childCount === count &&
         prev.data._dimmed === dimmed &&
+        prev.data._flow === flow &&
         prev.data._autoColor === autoColor
           ? prev.data
           : {
@@ -255,6 +275,7 @@ function CanvasInner() {
               _depth: depth,
               _childCount: count,
               _dimmed: dimmed,
+              _flow: flow,
               _autoColor: autoColor,
               _suppressMenu: false,
             };
@@ -349,6 +370,7 @@ function CanvasInner() {
     edgeColorMode,
     activeLayoutMode,
     rainbowBranches,
+    compactNodes,
     focusModeNodeId,
   ]);
   // Stable "locked for pan" copies keyed by the base node object: unselected
@@ -756,6 +778,8 @@ function CanvasInner() {
             ariaLabel="미니맵"
             nodeColor={(n) => {
               const data = n.data as MindMapNodeData;
+              if (compactNodes && data)
+                return compactNodeColor(data, data._autoColor);
               return (
                 data?.color ??
                 data?._autoColor ??

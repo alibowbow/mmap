@@ -35,7 +35,7 @@ export type MindMapNodeData = {
   // Optional per-node visual override. When absent, the workspace-wide style
   // is used. Share links preserve this so selected hierarchy levels can keep
   // a distinct silhouette without changing every node in the recipient's map.
-  style?: "card" | "soft" | "outline" | "line" | "pill" | "sticky" | "neon";
+  style?: "card" | "soft" | "outline" | "line" | "pill" | "sticky" | "neon" | "compact";
   icon?: string;
   emoji?: string;
   side?: BranchSide; // explicit branch direction (bidirectional layout)
@@ -56,6 +56,7 @@ export type MindMapNodeData = {
   _dimmed?: boolean; // presentation spotlight: fade non-current nodes
   _autoColor?: string; // rainbow-branch inherited color (explicit color wins)
   _suppressMenu?: boolean; // transient: a drag must not summon the node menu
+  _flow?: "left" | "right" | "up" | "down"; // display: the side its children grow toward
 };
 
 export type MindMapNode = Node<MindMapNodeData>;

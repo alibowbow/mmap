@@ -502,6 +502,9 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       saveStatus: "idle",
       revision: state.revision + 1,
     });
+    // Compact nodes are much smaller: re-pack the tree once they're measured.
+    if (patch.nodeStyle === "compact" && state.nodeStyle !== "compact")
+      layoutRuntime.packAfterMeasurement();
   }
   function inkFor(doc: MindMapDocument) {
     return {
@@ -2558,6 +2561,9 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         revision: s.revision + 1,
       }));
       get().addToast("공유된 맵을 사본으로 추가했습니다", "success");
+      // A link carries positions laid out for full-size cards (an assistant's
+      // MCP map always does); in the compact style, tighten them to fit.
+      if (get().nodeStyle === "compact") layoutRuntime.packAfterMeasurement();
       get().fitToView();
       return true;
     },

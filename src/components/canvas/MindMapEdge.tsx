@@ -157,6 +157,10 @@ export function MindMapEdge(props: EdgeProps) {
           style={{
             ...style,
             strokeLinecap: "round",
+            // Compact maps: lighter branches so the pills carry the colour.
+            ...(nodeStyle === "compact" && !selected
+              ? { strokeOpacity: 0.55 }
+              : {}),
             ...(dash ? { strokeDasharray: dash } : {}),
             ...(animated
               ? ({ "--mf-dash-cycle": `${cycle}px` } as React.CSSProperties)
