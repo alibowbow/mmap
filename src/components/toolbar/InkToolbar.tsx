@@ -18,8 +18,10 @@ import {
   RotateCw,
   Layers,
   ArrowDownToLine,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { useMindMapStore } from "@/store/mindMapStore";
 import { cn } from "@/lib/cn";
@@ -51,6 +53,11 @@ const modes: { id: InkTool; label: string; icon: typeof Hand }[] = [
   { id: "eraser", label: "지우개", icon: Eraser },
   { id: "pan", label: "이동", icon: Hand },
 ];
+// Folded toolbar on a narrow canvas: six 44px buttons is all a 320px phone fits.
+const compactModes: InkTool[] = ["node", "pen", "eraser", "pan"];
+// Canvas width at which brushes|modes and options|actions sit side by side.
+const ROOMY_CANVAS_WIDTH = 700;
+const COLLAPSED_KEY = "mindbranch-ink-toolbar-collapsed";
 const brushLabels = {
   pencil: "연필",
   pen: "펜",
@@ -103,8 +110,40 @@ export function InkToolbar() {
     setOptions(false);
     setClear(false);
   }, [doc]);
-  const drawing = tool !== "node",
-    brush = settings.brush ?? "pen",
+  // Folding is the viewer's own preference, kept across visits.
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    try {
+      setCollapsed(localStorage.getItem(COLLAPSED_KEY) === "1");
+    } catch {
+      // Storage blocked: start unfolded.
+    }
+  }, []);
+  const toggleCollapsed = () =>
+    setCollapsed((was) => {
+      try {
+        localStorage.setItem(COLLAPSED_KEY, was ? "0" : "1");
+      } catch {
+        // Storage blocked: the choice lasts for this visit only.
+      }
+      return !was;
+    });
+  const drawing = tool !== "node";
+  // Lay rows side by side when the canvas (not the window: the sidebar may
+  // take part of it) is wide enough, so the toolbar covers less of the map.
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [roomy, setRoomy] = useState(false);
+  useEffect(() => {
+    const host = toolbarRef.current?.parentElement;
+    if (!host) return;
+    const update = () => setRoomy(host.clientWidth >= ROOMY_CANVAS_WIDTH);
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [drawing]);
+  const brush = settings.brush ?? "pen",
     paper = ink.paper ?? { ...DEFAULT_PAPER, kind: "none" as const };
   const btn =
     "flex h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded-xl px-2 text-xs font-semibold disabled:opacity-30 hover:bg-surface-sunken";
@@ -176,6 +215,27 @@ export function InkToolbar() {
         ...items.filter((item) => !selectedIds.includes(item.id)),
         ...selectedItems,
       ]);
+  const modeButton = ({ id, label, icon: Icon }: (typeof modes)[number]) => (
+    <button
+      key={id}
+      aria-label={label + " 모드"}
+      aria-pressed={
+        tool === id || (id === "pen" && (tool === "stamp" || tool === "label"))
+      }
+      disabled={busy}
+      onClick={() => setTool(id)}
+      className={cn(
+        btn,
+        "flex-col gap-0.5 px-2",
+        tool === id
+          ? "bg-brand text-brand-contrast hover:!bg-brand hover:bg-brand"
+          : "text-ink-soft",
+      )}
+    >
+      <Icon size={17} />
+      <span className="text-[10px]">{label}</span>
+    </button>
+  );
   const modebar = (
     <div
       data-ink-modebar
@@ -183,29 +243,38 @@ export function InkToolbar() {
       aria-label="편집 모드"
       className="flex justify-center gap-0.5 p-1"
     >
-      {modes.map(({ id, label, icon: Icon }) => (
-        <button
-          key={id}
-          aria-label={label + " 모드"}
-          aria-pressed={
-            tool === id ||
-            (id === "pen" && (tool === "stamp" || tool === "label"))
-          }
-          disabled={busy}
-          onClick={() => setTool(id)}
-          className={cn(
-            btn,
-            "flex-col gap-0.5 px-2",
-            tool === id
-              ? "bg-brand text-brand-contrast hover:!bg-brand hover:bg-brand"
-              : "text-ink-soft",
-          )}
-        >
-          <Icon size={17} />
-          <span className="text-[10px]">{label}</span>
-        </button>
-      ))}
+      {modes.map(modeButton)}
     </div>
+  );
+  const undoButton = (
+    <button
+      className={btn}
+      disabled={busy || !undo}
+      aria-label="손그림 실행 취소"
+      onClick={() => useMindMapStore.getState().undo()}
+    >
+      <Undo2 size={17} />
+    </button>
+  );
+  // In a row when there's room; on a narrow unfolded toolbar every row is
+  // already full, so it floats as a tab above the top-right corner instead
+  // of adding a row.
+  const collapseToggle = (floating = false) => (
+    <button
+      data-ink-collapse
+      className={cn(
+        btn,
+        "flex-col gap-0.5 px-2 text-ink-soft",
+        floating &&
+          "absolute bottom-full right-0 mb-1.5 border border-line bg-surface-raised/95 shadow-soft backdrop-blur-md",
+      )}
+      aria-label={collapsed ? "그리기 도구 펼치기" : "그리기 도구 접기"}
+      aria-expanded={!collapsed}
+      onClick={toggleCollapsed}
+    >
+      {collapsed ? <ChevronUp size={17} /> : <ChevronDown size={17} />}
+      <span className="text-[10px]">{collapsed ? "펼치기" : "접기"}</span>
+    </button>
   );
   const range = (
     label: string,
@@ -256,283 +325,332 @@ export function InkToolbar() {
       )}
       {drawing && (
         <div
+          ref={toolbarRef}
           data-ink-toolbar
+          data-collapsed={collapsed || undefined}
+          data-roomy={roomy || undefined}
           style={{ bottom: "calc(.75rem + env(safe-area-inset-bottom))" }}
-          className="absolute left-1/2 z-30 max-w-[calc(100%-1rem)] -translate-x-1/2 rounded-2xl border border-line bg-surface-raised/95 p-1 shadow-float backdrop-blur-md"
+          className={cn(
+            "absolute inset-x-2 z-30 mx-auto w-fit rounded-2xl border border-line bg-surface-raised/95 p-1 shadow-float backdrop-blur-md transition-opacity duration-200",
+            // Mid-stroke, step out of the way so the ink under the toolbar stays visible.
+            busy && "pointer-events-none opacity-20",
+          )}
         >
-          <div
-            data-ink-brushbar
-            role="toolbar"
-            aria-label="빠른 그리기 도구"
-            className="flex justify-center gap-0.5 border-b border-line pb-1"
-          >
-            {BRUSHES.map((b) => {
-              const paint = brushPaintSettings(settings, b);
-              return (
-                <button
-                  key={b}
-                  aria-label={BRUSH_NAMES[b] + " 도구"}
-                  aria-pressed={tool === "pen" && brush === b}
-                  disabled={busy}
-                  onClick={() => chooseBrush(b)}
+          {collapsed ? (
+            <div
+              role="toolbar"
+              aria-label="접힌 그리기 도구"
+              className="flex justify-center gap-0.5 p-1"
+            >
+              {(roomy
+                ? modes
+                : modes.filter((mode) => compactModes.includes(mode.id))
+              ).map(modeButton)}
+              {undoButton}
+              {collapseToggle()}
+            </div>
+          ) : (
+            <>
+              <div className={cn("flex", roomy ? "items-center" : "flex-col")}>
+                <div
+                  data-ink-brushbar
+                  role="toolbar"
+                  aria-label="빠른 그리기 도구"
                   className={cn(
-                    btn,
-                    "w-11 flex-col gap-0 px-0",
-                    tool === "pen" &&
-                      brush === b &&
-                      "bg-brand text-brand-contrast hover:!bg-brand",
+                    "flex justify-center gap-0.5 border-line",
+                    roomy ? "border-r pr-1" : "border-b pb-1",
                   )}
                 >
-                  <svg
-                    viewBox="0 0 50 16"
-                    className="h-4 w-8"
-                    aria-hidden="true"
-                  >
-                    <AnalogMark
-                      item={{
-                        id: "quick-" + b,
-                        brush: b,
-                        color: paint.color ?? settings.color,
-                        opacity: paint.opacity ?? settings.opacity,
-                        width:
-                          b === "branch"
-                            ? 7
-                            : Math.min(10, BRUSH_WIDTH[b] * 0.35),
-                        seed: 7,
-                        materialStyle: settings.materialStyle,
-                        branchStyle:
-                          b === "branch" || b === "brush"
-                            ? "hand-v1"
-                            : undefined,
-                        points: [
-                          { x: 5, y: 10, pressure: 0.75 },
-                          { x: 22, y: 6, pressure: 1 },
-                          { x: 45, y: 9, pressure: 0.65 },
-                        ],
-                      }}
-                    />
-                  </svg>
-                  <span className="text-[10px]">{brushLabels[b]}</span>
-                </button>
-              );
-            })}
-          </div>
-          {tool === "pen" && (
-            <div
-              data-ink-colors
-              role="group"
-              aria-label="빠른 색상"
-              className="flex justify-center border-b border-line py-1"
-            >
-              {swatches(softBrush ? MARKER_PALETTE : inkPalette)}
-            </div>
-          )}
-          {selectedItems.length > 0 &&
-            (tool === "select" || tool === "reshape") && (
-              <div
-                className="flex justify-center overflow-x-auto border-b border-line pb-1"
-                role="toolbar"
-                aria-label="선택 항목 변환"
-              >
-                <button
-                  className={btn}
-                  disabled={busy}
-                  aria-label="선택 항목 작게"
-                  onClick={() => transform(1 / 1.15, 0)}
-                >
-                  <ZoomOut size={17} />
-                </button>
-                <button
-                  className={btn}
-                  disabled={busy}
-                  aria-label="선택 항목 크게"
-                  onClick={() => transform(1.15, 0)}
-                >
-                  <ZoomIn size={17} />
-                </button>
-                <button
-                  className={btn}
-                  disabled={busy}
-                  aria-label="선택 항목 왼쪽 회전"
-                  onClick={() => transform(1, -15)}
-                >
-                  <RotateCcw size={17} />
-                </button>
-                <button
-                  className={btn}
-                  disabled={busy}
-                  aria-label="선택 항목 오른쪽 회전"
-                  onClick={() => transform(1, 15)}
-                >
-                  <RotateCw size={17} />
-                </button>
-                <button
-                  className={btn}
-                  disabled={busy}
-                  aria-label="선택 항목 맨 앞으로"
-                  onClick={bringForward}
-                >
-                  <Layers size={17} />
-                </button>
-                <button
-                  className={btn}
-                  disabled={busy}
-                  aria-label="선택 항목 삭제"
-                  onClick={() =>
-                    useMindMapStore.getState().eraseInkStrokes(selectedIds)
-                  }
-                >
-                  <Trash2 size={17} />
-                </button>
+                  {BRUSHES.map((b) => {
+                    const paint = brushPaintSettings(settings, b);
+                    return (
+                      <button
+                        key={b}
+                        aria-label={BRUSH_NAMES[b] + " 도구"}
+                        aria-pressed={tool === "pen" && brush === b}
+                        disabled={busy}
+                        onClick={() => chooseBrush(b)}
+                        className={cn(
+                          btn,
+                          "w-11 flex-col gap-0 px-0",
+                          tool === "pen" &&
+                            brush === b &&
+                            "bg-brand text-brand-contrast hover:!bg-brand",
+                        )}
+                      >
+                        <svg
+                          viewBox="0 0 50 16"
+                          className="h-4 w-8"
+                          aria-hidden="true"
+                        >
+                          <AnalogMark
+                            item={{
+                              id: "quick-" + b,
+                              brush: b,
+                              color: paint.color ?? settings.color,
+                              opacity: paint.opacity ?? settings.opacity,
+                              width:
+                                b === "branch"
+                                  ? 7
+                                  : Math.min(10, BRUSH_WIDTH[b] * 0.35),
+                              seed: 7,
+                              materialStyle: settings.materialStyle,
+                              branchStyle:
+                                b === "branch" || b === "brush"
+                                  ? "hand-v1"
+                                  : undefined,
+                              points: [
+                                { x: 5, y: 10, pressure: 0.75 },
+                                { x: 22, y: 6, pressure: 1 },
+                                { x: 45, y: 9, pressure: 0.65 },
+                              ],
+                            }}
+                          />
+                        </svg>
+                        <span className="text-[10px]">{brushLabels[b]}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {modebar}
               </div>
-            )}
-          {selectedItems.length === 1 &&
-            selected &&
-            isStroke(selected) &&
-            (selected.brush === "brush" || selected.brush === "branch") && (
-              <button
-                className={cn(btn, "w-full border-b border-line")}
-                disabled={busy || !!selected.erasures?.length}
-                title={
-                  selected.erasures?.length
-                    ? "부분 지운 획은 곡선을 다듬을 수 없습니다"
-                    : undefined
-                }
-                onClick={() =>
-                  setTool(tool === "reshape" ? "select" : "reshape")
-                }
+              {selectedItems.length === 1 &&
+                selected &&
+                isStroke(selected) &&
+                (selected.brush === "brush" || selected.brush === "branch") && (
+                  <button
+                    className={cn(btn, "w-full border-t border-line")}
+                    disabled={busy || !!selected.erasures?.length}
+                    title={
+                      selected.erasures?.length
+                        ? "부분 지운 획은 곡선을 다듬을 수 없습니다"
+                        : undefined
+                    }
+                    onClick={() =>
+                      setTool(tool === "reshape" ? "select" : "reshape")
+                    }
+                  >
+                    <Spline size={16} />
+                    {tool === "reshape" ? "곡선 다듬기 완료" : "곡선 다듬기"}
+                  </button>
+                )}
+              {selectedItems.length === 1 &&
+              selected &&
+              isStroke(selected) &&
+              selected.erasures?.length ? (
+                <p className="px-2 py-1 text-center text-[10px] text-ink-soft">
+                  부분 지운 획은 곡선 다듬기를 지원하지 않습니다.
+                </p>
+              ) : null}
+              <div
+                className={cn(
+                  "flex border-t border-line pt-1",
+                  roomy ? "items-center justify-center" : "flex-col",
+                )}
               >
-                <Spline size={16} />
-                {tool === "reshape" ? "곡선 다듬기 완료" : "곡선 다듬기"}
-              </button>
-            )}
-          {selectedItems.length === 1 &&
-          selected &&
-          isStroke(selected) &&
-          selected.erasures?.length ? (
-            <p className="px-2 py-1 text-center text-[10px] text-ink-soft">
-              부분 지운 획은 곡선 다듬기를 지원하지 않습니다.
-            </p>
-          ) : null}
-          {modebar}
-          {tool === "eraser" && (
-            <div
-              className="flex justify-center gap-1 border-t border-line pt-1"
-              role="group"
-              aria-label="지우개 방식"
-            >
-              {(["partial", "stroke"] as const).map((mode) => (
-                <button
-                  key={mode}
-                  className={cn(
-                    btn,
-                    (settings.eraserMode ?? "stroke") === mode &&
-                      "bg-brand text-brand-contrast hover:!bg-brand",
+                {tool === "pen" && (
+                  <div
+                    data-ink-colors
+                    role="group"
+                    aria-label="빠른 색상"
+                    className={cn(
+                      "flex justify-center border-line",
+                      roomy ? "border-r pr-1" : "border-b pb-1",
+                    )}
+                  >
+                    {swatches(softBrush ? MARKER_PALETTE : inkPalette)}
+                  </div>
+                )}
+                {selectedItems.length > 0 &&
+                  (tool === "select" || tool === "reshape") && (
+                    <div
+                      className={cn(
+                        "flex justify-center overflow-x-auto border-line",
+                        roomy ? "border-r pr-1" : "border-b pb-1",
+                      )}
+                      role="toolbar"
+                      aria-label="선택 항목 변환"
+                    >
+                      <button
+                        className={btn}
+                        disabled={busy}
+                        aria-label="선택 항목 작게"
+                        onClick={() => transform(1 / 1.15, 0)}
+                      >
+                        <ZoomOut size={17} />
+                      </button>
+                      <button
+                        className={btn}
+                        disabled={busy}
+                        aria-label="선택 항목 크게"
+                        onClick={() => transform(1.15, 0)}
+                      >
+                        <ZoomIn size={17} />
+                      </button>
+                      <button
+                        className={btn}
+                        disabled={busy}
+                        aria-label="선택 항목 왼쪽 회전"
+                        onClick={() => transform(1, -15)}
+                      >
+                        <RotateCcw size={17} />
+                      </button>
+                      <button
+                        className={btn}
+                        disabled={busy}
+                        aria-label="선택 항목 오른쪽 회전"
+                        onClick={() => transform(1, 15)}
+                      >
+                        <RotateCw size={17} />
+                      </button>
+                      <button
+                        className={btn}
+                        disabled={busy}
+                        aria-label="선택 항목 맨 앞으로"
+                        onClick={bringForward}
+                      >
+                        <Layers size={17} />
+                      </button>
+                      <button
+                        className={btn}
+                        disabled={busy}
+                        aria-label="선택 항목 삭제"
+                        onClick={() =>
+                          useMindMapStore
+                            .getState()
+                            .eraseInkStrokes(selectedIds)
+                        }
+                      >
+                        <Trash2 size={17} />
+                      </button>
+                    </div>
                   )}
-                  aria-pressed={(settings.eraserMode ?? "stroke") === mode}
-                  disabled={busy}
-                  onClick={() => setSettings({ eraserMode: mode })}
+                {tool === "eraser" && (
+                  <div
+                    className={cn(
+                      "flex justify-center gap-1 border-line",
+                      roomy ? "border-r pr-1" : "border-b pb-1",
+                    )}
+                    role="group"
+                    aria-label="지우개 방식"
+                  >
+                    {(["partial", "stroke"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        className={cn(
+                          btn,
+                          (settings.eraserMode ?? "stroke") === mode &&
+                            "bg-brand text-brand-contrast hover:!bg-brand",
+                        )}
+                        aria-pressed={
+                          (settings.eraserMode ?? "stroke") === mode
+                        }
+                        disabled={busy}
+                        onClick={() => setSettings({ eraserMode: mode })}
+                      >
+                        {mode === "partial" ? "부분 지우기" : "획 지우기"}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div
+                  className={cn(
+                    "flex justify-center gap-0.5",
+                    roomy ? "pl-1" : "pt-1",
+                  )}
+                  role="toolbar"
+                  aria-label="손그림 도구"
                 >
-                  {mode === "partial" ? "부분 지우기" : "획 지우기"}
-                </button>
-              ))}
-            </div>
+                  <button
+                    className={cn(btn, "flex-col w-16 px-0 text-ink")}
+                    disabled={busy}
+                    aria-label="그리기 도구"
+                    onClick={() => setOptions(true)}
+                  >
+                    <span className="flex gap-1">
+                      <span
+                        className="h-3 w-3 rounded-full"
+                        style={{ background: settings.color }}
+                      />
+                      <SlidersHorizontal size={14} />
+                    </span>
+                    <span className="text-[10px]">
+                      설정 · {settings.width}px
+                    </span>
+                  </button>
+                  {undoButton}
+                  <button
+                    className={btn}
+                    disabled={busy || !redo}
+                    aria-label="손그림 다시 실행"
+                    onClick={() => useMindMapStore.getState().redo()}
+                  >
+                    <Redo2 size={17} />
+                  </button>
+                  <button
+                    className={btn}
+                    disabled={busy}
+                    aria-label="축소"
+                    onClick={() => {
+                      const s = useMindMapStore.getState();
+                      s.noteCameraIntent();
+                      void s.flow?.zoomOut();
+                    }}
+                  >
+                    <ZoomOut size={17} />
+                  </button>
+                  <button
+                    className={btn}
+                    disabled={busy}
+                    aria-label="확대"
+                    onClick={() => {
+                      const s = useMindMapStore.getState();
+                      s.noteCameraIntent();
+                      void s.flow?.zoomIn();
+                    }}
+                  >
+                    <ZoomIn size={17} />
+                  </button>
+                  <button
+                    className={btn}
+                    disabled={busy}
+                    aria-label="노드와 잉크 화면 맞춤"
+                    onClick={() => useMindMapStore.getState().fitToView()}
+                  >
+                    <Scan size={17} />
+                  </button>
+                  {roomy && collapseToggle()}
+                </div>
+              </div>
+              {!roomy && collapseToggle(true)}
+              <p
+                className="px-1 pt-1 text-center text-[10px] text-ink-soft"
+                aria-live="polite"
+              >
+                {tool === "select"
+                  ? selectedItems.length > 1
+                    ? `${selectedItems.length}개 선택 · 끌어서 함께 이동`
+                    : "획·그림을 탭하고 끌기 · Shift로 추가 선택"
+                  : tool === "lasso"
+                    ? "획·그림을 둘러싸기 → 선택 모드에서 함께 이동"
+                    : tool === "reshape"
+                      ? "시작·중간·끝 손잡이를 끌어 곡선 다듬기"
+                      : tool === "eraser"
+                        ? settings.eraserMode === "partial"
+                          ? "닿은 부분만 지우기 · 실행 취소로 복원"
+                          : "닿은 획·그림 지우기"
+                        : tool === "pan"
+                          ? "한 손가락 이동 · 두 손가락 확대"
+                          : tool === "label"
+                            ? "도구함에서 글씨 입력 → 화면 탭"
+                            : tool === "stamp"
+                              ? "탭해서 그림 · 끌어서 크기 정하기"
+                              : brush === "branch"
+                                ? "시작에서 끝으로 끌기 · 두 손가락 이동"
+                                : "자유 필기 · 펜/손가락 그리기 · 두 손가락 이동"}
+              </p>
+            </>
           )}
-          <div
-            className="flex justify-center gap-0.5 border-t border-line pt-1"
-            role="toolbar"
-            aria-label="손그림 도구"
-          >
-            <button
-              className={cn(btn, "flex-col w-16 px-0 text-ink")}
-              disabled={busy}
-              aria-label="그리기 도구"
-              onClick={() => setOptions(true)}
-            >
-              <span className="flex gap-1">
-                <span
-                  className="h-3 w-3 rounded-full"
-                  style={{ background: settings.color }}
-                />
-                <SlidersHorizontal size={14} />
-              </span>
-              <span className="text-[10px]">설정 · {settings.width}px</span>
-            </button>
-            <button
-              className={btn}
-              disabled={busy || !undo}
-              aria-label="손그림 실행 취소"
-              onClick={() => useMindMapStore.getState().undo()}
-            >
-              <Undo2 size={17} />
-            </button>
-            <button
-              className={btn}
-              disabled={busy || !redo}
-              aria-label="손그림 다시 실행"
-              onClick={() => useMindMapStore.getState().redo()}
-            >
-              <Redo2 size={17} />
-            </button>
-            <button
-              className={btn}
-              disabled={busy}
-              aria-label="축소"
-              onClick={() => {
-                const s = useMindMapStore.getState();
-                s.noteCameraIntent();
-                void s.flow?.zoomOut();
-              }}
-            >
-              <ZoomOut size={17} />
-            </button>
-            <button
-              className={btn}
-              disabled={busy}
-              aria-label="확대"
-              onClick={() => {
-                const s = useMindMapStore.getState();
-                s.noteCameraIntent();
-                void s.flow?.zoomIn();
-              }}
-            >
-              <ZoomIn size={17} />
-            </button>
-            <button
-              className={btn}
-              disabled={busy}
-              aria-label="노드와 잉크 화면 맞춤"
-              onClick={() => useMindMapStore.getState().fitToView()}
-            >
-              <Scan size={17} />
-            </button>
-          </div>
-          <p
-            className="px-1 pt-1 text-center text-[10px] text-ink-soft"
-            aria-live="polite"
-          >
-            {tool === "select"
-              ? selectedItems.length > 1
-                ? `${selectedItems.length}개 선택 · 끌어서 함께 이동`
-                : "획·그림을 탭하고 끌기 · Shift로 추가 선택"
-              : tool === "lasso"
-                ? "획·그림을 둘러싸기 → 선택 모드에서 함께 이동"
-                : tool === "reshape"
-                  ? "시작·중간·끝 손잡이를 끌어 곡선 다듬기"
-                  : tool === "eraser"
-                    ? settings.eraserMode === "partial"
-                      ? "닿은 부분만 지우기 · 실행 취소로 복원"
-                      : "닿은 획·그림 지우기"
-                    : tool === "pan"
-                      ? "한 손가락 이동 · 두 손가락 확대"
-                      : tool === "label"
-                        ? "도구함에서 글씨 입력 → 화면 탭"
-                        : tool === "stamp"
-                          ? "탭해서 그림 · 끌어서 크기 정하기"
-                          : brush === "branch"
-                            ? "시작에서 끝으로 끌기 · 두 손가락 이동"
-                            : "자유 필기 · 펜/손가락 그리기 · 두 손가락 이동"}
-          </p>
         </div>
       )}
       {board === "blank" && !inkItems(ink).length && (
