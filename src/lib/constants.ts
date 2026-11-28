@@ -24,7 +24,8 @@ export type NodeStyle =
   | "line"
   | "pill"
   | "sticky"
-  | "neon";
+  | "neon"
+  | "compact";
 
 export type NodeStyleOption = {
   id: NodeStyle;
@@ -36,6 +37,7 @@ export const NODE_STYLE_OPTIONS: NodeStyleOption[] = [
   { id: "card", label: "카드", icon: "Square" },
   { id: "soft", label: "둥근", icon: "Circle" },
   { id: "pill", label: "캡슐", icon: "Pill" },
+  { id: "compact", label: "컴팩트", icon: "ListTree" },
   { id: "sticky", label: "포스트잇", icon: "StickyNote" },
   { id: "neon", label: "네온", icon: "Zap" },
   { id: "outline", label: "윤곽선", icon: "SquareDashed" },
@@ -239,6 +241,23 @@ export const THEME_PRESETS: ThemePreset[] = [
       nodeStyle: "line",
       edgeStyle: "taper",
       edgeWidth: 2,
+      edgeColorMode: "node",
+      edgeLine: "solid",
+      edgeAnimated: false,
+      rainbowBranches: true,
+      nodeTint: false,
+      canvasBg: "none",
+    },
+  },
+  {
+    id: "compact",
+    label: "컴팩트",
+    description: "한 줄 노드 + 가는 가지 — 큰 맵도 한눈에",
+    swatch: ["#818cf8", "#5eead4"],
+    settings: {
+      nodeStyle: "compact",
+      edgeStyle: "curved",
+      edgeWidth: 1.5,
       edgeColorMode: "node",
       edgeLine: "solid",
       edgeAnimated: false,

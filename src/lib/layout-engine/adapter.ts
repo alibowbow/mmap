@@ -1,5 +1,6 @@
 import type { Edge, MindMapNode, MindMapRelation } from "@/types/mindmap";
 import { branchHalfWidth } from "../branchWidth";
+import { COMPACT_LEVEL_GAP, COMPACT_NODE_GAP } from "../compactStyle";
 import { defaultPorts } from "./ports";
 import {
   DEFAULT_OPTIONS,
@@ -201,6 +202,10 @@ export function adaptInput(
     expansionBoundaryIds: [],
     options: {
       ...DEFAULT_OPTIONS,
+      // Compact maps pack one-line nodes into tight columns.
+      ...(options.nodeStyle === "compact"
+        ? { nodeGap: COMPACT_NODE_GAP, levelGap: COMPACT_LEVEL_GAP }
+        : {}),
       maxCandidateChecks: Math.min(
         24_000_000,
         Math.max(

@@ -17,6 +17,8 @@
     "bench:layout": "node --import tsx scripts/bench-layout.ts",
     "test:e2e": "node --import tsx tests/e2e/layout.cjs",
     "test:ink": "node --import tsx --test tests/ink/*.test.ts",
+    "test:mcp": "node --import tsx --test tests/mcp/*.test.ts",
+    "test:style": "node --import tsx --test tests/style/*.test.ts",
     "test:ink-e2e": "node --import tsx tests/e2e/ink.cjs",
     "test:studio-e2e": "node --import tsx tests/e2e/studio.cjs",
     "test:branch-e2e": "node --import tsx tests/e2e/branch.cjs",
