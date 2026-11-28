@@ -8,6 +8,7 @@
 /verification/*.png
 /verification/*.svg
 /verification/*.log
+/verification/io-*.json
 
 # next.js
 /.next/
@@ -31,3 +32,14 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/verification/ink/
+/verification/production-*.json
+
+/verification/studio/
+
+/verification/branch/
+
+/verification/editing/
+
+/verification/ink-tool-access/

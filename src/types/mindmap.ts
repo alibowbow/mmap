@@ -74,6 +74,113 @@ export type MindMapRelation = {
   label?: string;
 };
 
+// Immutable world-space ink. Pointer samples are collected outside the store;
+// only completed gestures enter history and persistence.
+export type InkPoint = { x: number; y: number; pressure: number };
+export type InkErasure = {
+  points: { x: number; y: number }[];
+  radius: number;
+};
+export type AnalogBrush =
+  | "pen"
+  | "pencil"
+  | "marker"
+  | "highlighter"
+  | "brush"
+  | "branch";
+export type InkTransform = {
+  x: number;
+  y: number;
+  scale: number;
+  rotation: number;
+};
+export type StampKind =
+  | "circle"
+  | "box"
+  | "arrow"
+  | "star"
+  | "leaf"
+  | "bulb"
+  | "heart"
+  | "book"
+  | "sun"
+  | "cloud";
+export type InkObject = {
+  id: string;
+  kind: "stamp" | "label";
+  shape?: StampKind;
+  text?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  fill: boolean;
+  fontSize: number;
+  transform?: InkTransform;
+};
+export type PaperSpec = {
+  kind: "none" | "white" | "cream" | "kraft";
+  texture: number;
+  seed: number;
+};
+export type InkStroke = {
+  id: string;
+  color: string;
+  width: number;
+  points: InkPoint[];
+  brush?: AnalogBrush;
+  seed?: number;
+  opacity?: number;
+  texture?: number;
+  taper?: number;
+  // Absent/classic retains the released renderer; hand-v1 is deterministic.
+  branchStyle?: "classic" | "hand-v1";
+  materialStyle?: "classic" | "grain-v1";
+  // Local-space masks preserve the original pressure/taper after partial erase.
+  erasures?: InkErasure[];
+  joinWidth?: number;
+  curve?: number;
+  transform?: InkTransform;
+};
+export type InkData = {
+  version: 1 | 2 | 3 | 4;
+  strokes: InkStroke[];
+  objects?: InkObject[];
+  order?: string[];
+  paper?: PaperSpec;
+};
+export type InkTool =
+  | "node"
+  | "pen"
+  | "eraser"
+  | "pan"
+  | "select"
+  | "lasso"
+  | "reshape"
+  | "stamp"
+  | "label";
+export type InkSettings = {
+  color: string;
+  width: number;
+  brush?: AnalogBrush;
+  opacity?: number;
+  texture?: number;
+  taper?: number;
+  // Absent/classic retains the released renderer; hand-v1 is deterministic.
+  branchStyle?: "classic" | "hand-v1";
+  materialStyle?: "classic" | "grain-v1";
+  connectBranches?: boolean;
+  eraserMode?: "stroke" | "partial";
+  labelOnBranch?: boolean;
+  curve?: number;
+  shape?: StampKind;
+  text?: string;
+  fontSize?: number;
+  fill?: boolean;
+  recentColors?: string[];
+};
+
 // A saved point-in-time copy of a document's content (local version history).
 export type MindMapSnapshot = {
   id: string;
@@ -83,6 +190,8 @@ export type MindMapSnapshot = {
   edges: Edge[];
   relations?: MindMapRelation[];
   layoutMode?: LayoutMode;
+  ink?: InkData;
+  boardMode?: "map" | "blank";
 };
 
 export type MindMapDocument = {
@@ -92,14 +201,36 @@ export type MindMapDocument = {
   edges: Edge[];
   relations?: MindMapRelation[];
   viewport?: MindMapViewport;
+  boardMode?: "map" | "blank";
+  ink?: InkData;
+  inkSettings?: InkSettings;
   pinned?: boolean;
   layoutMode?: LayoutMode; // last auto-layout applied (edge-face routing)
+  // Portable document design. Older workspaces inherit their saved global design.
+  appearance?: MindMapAppearance;
   snapshots?: MindMapSnapshot[];
   createdAt: string;
   updatedAt: string;
 };
 
 export type MindMapTheme = "light" | "dark" | "system";
+
+export type MindMapAppearance = Pick<
+  MindMapWorkspace,
+  | "theme"
+  | "font"
+  | "nodeStyle"
+  | "levelFontSizes"
+  | "edgeStyle"
+  | "edgeAnimated"
+  | "edgeWidth"
+  | "edgeColorMode"
+  | "edgeLine"
+  | "nodeTint"
+  | "canvasBg"
+  | "accent"
+  | "rainbowBranches"
+>;
 
 export type LayoutMode = "right-tree" | "bidirectional" | "vertical" | "radial";
 

@@ -29,7 +29,10 @@ export type LayoutRequest = Partial<
   >
 >;
 function snapshot(
-  s: Pick<MindMapState, "nodes" | "edges" | "relations" | "activeLayoutMode">,
+  s: Pick<
+    MindMapState,
+    "nodes" | "edges" | "relations" | "activeLayoutMode" | "ink" | "boardMode"
+  >,
 ): HistoryEntry {
   return {
     nodes: s.nodes.map((n) => ({
@@ -47,6 +50,8 @@ function snapshot(
     })),
     relations: s.relations.map((r) => ({ ...r })),
     layoutMode: s.activeLayoutMode,
+    ink: s.ink,
+    boardMode: s.boardMode,
   };
 }
 function meaning(
@@ -76,6 +81,7 @@ export class LayoutRuntime {
   private labels = new Map<string, { width: number; height: number }>();
   private protectedIds = new Set<string>();
   private measurementPasses = 0;
+  private preserveInitialPositions = true;
   private cameraVersion = 0;
   constructor(
     private get: () => MindMapState,
@@ -93,6 +99,7 @@ export class LayoutRuntime {
     this.cancel();
     const s = this.get();
     this.measurementPasses = 0;
+    this.preserveInitialPositions = false;
     this.transaction = {
       id: `tx${++this.serial}`,
       kind,
@@ -105,11 +112,18 @@ export class LayoutRuntime {
   record(
     next: Pick<
       MindMapState,
-      "nodes" | "edges" | "relations" | "activeLayoutMode"
+      "nodes" | "edges" | "relations" | "activeLayoutMode" | "ink" | "boardMode"
     >,
   ) {
     const t = this.transaction;
-    if (!t || t.recorded || meaning(next) === t.signature) return;
+    if (
+      !t ||
+      t.recorded ||
+      (meaning(next) === t.signature &&
+        next.ink === t.before.ink &&
+        next.boardMode === t.before.boardMode)
+    )
+      return;
     t.recorded = true;
     this.set({
       history: [...this.get().history, t.before].slice(-60),
@@ -153,11 +167,18 @@ export class LayoutRuntime {
     }
     this.set({ layoutBusy: false, layoutStamp: this.stamp });
   }
+  // History restores explicit coordinates. Late mount/size observations may
+  // refresh routing, but only a new edit should opt into placement again.
+  restorePositions() {
+    this.cancel(true);
+    this.preserveInitialPositions = true;
+  }
   reset() {
     this.cancel(true);
     this.ports.clear();
     this.labels.clear();
     this.measurementPasses = 0;
+    this.preserveInitialPositions = true;
     this.stamp = {
       ...this.stamp,
       documentId: this.get().activeDocumentId ?? "",
@@ -182,7 +203,7 @@ export class LayoutRuntime {
         if (before.editingNodeId)
           this.protectedIds.delete(before.editingNodeId);
         this.queue({
-          routingOnly: false,
+          routingOnly: this.kind === "view",
           changedNodeIds: before.editingNodeId ? [before.editingNodeId] : [],
         });
       }
@@ -198,6 +219,9 @@ export class LayoutRuntime {
     const relationsChanged =
       s.relations !== before.relations &&
       JSON.stringify(s.relations) !== JSON.stringify(before.relations);
+    // Opening/importing a map is a read, even when a font's new metrics arrive.
+    // Only an actual edit or design change opts back into automatic placement.
+    if (fontChanged || relationsChanged) this.preserveInitialPositions = false;
     if (
       s.nodes === before.nodes &&
       !optionsChanged &&
@@ -246,7 +270,7 @@ export class LayoutRuntime {
       }
       if (structure) {
         structural = true;
-        if (p.data.collapsed && !n.data.collapsed) {
+        if (this.kind !== "view" && p.data.collapsed && !n.data.collapsed) {
           changed.push(n.id);
           const kids = s.nodes.filter((child) => child.data.parentId === n.id);
           if (
@@ -300,7 +324,9 @@ export class LayoutRuntime {
       previousObstacleRects: previous,
       compact: removed,
       routingOnly:
+        this.kind === "view" ||
         !!s.editingNodeId ||
+        (this.preserveInitialPositions && !content && !structural) ||
         freeDrag ||
         onlyCollapsed ||
         (!structural && !geometry && !fontChanged),
@@ -331,6 +357,10 @@ export class LayoutRuntime {
     this.queue({ changedNodeIds: changed, routingOnly: true });
   }
   dimensionsChanged() {
+    if (this.kind === "view" || this.preserveInitialPositions) {
+      this.queue({ routingOnly: true });
+      return;
+    }
     if (this.get().editingNodeId || this.isDragging) {
       this.queue({ routingOnly: true });
       return;

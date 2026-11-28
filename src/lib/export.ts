@@ -1,16 +1,32 @@
 import { walkTree } from "@/lib/tree";
 import type { MindMapDocument } from "@/types/mindmap";
+import { appearanceFrom } from "./appearance";
+
+export const DOCUMENT_FORMAT = "mindforge-document";
+export const DOCUMENT_EXPORT_VERSION = 6;
 
 // ── JSON ─────────────────────────────────────────────────────────────────────
 export function exportDocumentJson(doc: MindMapDocument): string {
   return JSON.stringify(
     {
-      format: "mindforge-document",
-      version: 1,
-      document: doc,
+      format: DOCUMENT_FORMAT,
+      version:
+        doc.ink?.version === 4 ||
+        doc.inkSettings?.materialStyle === "grain-v1" ||
+        doc.inkSettings?.connectBranches !== undefined ||
+        doc.inkSettings?.eraserMode !== undefined ||
+        doc.inkSettings?.labelOnBranch !== undefined ||
+        doc.snapshots?.some((s) => s.ink?.version === 4)
+          ? 6
+          : doc.ink?.version === 3 ||
+              doc.inkSettings?.branchStyle === "hand-v1" ||
+              doc.snapshots?.some((s) => s.ink?.version === 3)
+            ? 5
+            : 4,
+      document: { ...doc, appearance: appearanceFrom(doc.appearance) },
     },
     null,
-    2
+    doc.ink?.strokes.length || doc.ink?.objects?.length ? undefined : 2,
   );
 }
 
@@ -35,9 +51,7 @@ export function exportMarkdown(doc: MindMapDocument): string {
     }
     if (node.data.checklist?.length) {
       for (const item of node.data.checklist) {
-        lines.push(
-          `${indent}  - [${item.checked ? "x" : " "}] ${item.text}`
-        );
+        lines.push(`${indent}  - [${item.checked ? "x" : " "}] ${item.text}`);
       }
     }
   });
@@ -58,7 +72,7 @@ export function exportOutlineText(doc: MindMapDocument): string {
 export function downloadFile(
   filename: string,
   content: string,
-  mime = "text/plain"
+  mime = "text/plain",
 ): void {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);

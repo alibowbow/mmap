@@ -1,6 +1,21 @@
 "use client";
 
 import {
+  DEFAULT_INK_SETTINGS,
+  EMPTY_INK,
+  inkBounds,
+  validateInk,
+  validInkSettings,
+  validPaper,
+  inkItems,
+  inkVersion,
+  isStroke,
+  type InkItem,
+  DEFAULT_PAPER,
+  MAX_INK_POINTS,
+  MAX_INK_STROKES,
+} from "@/lib/ink";
+import {
   applyEdgeChanges,
   applyNodeChanges,
   type EdgeChange,
@@ -61,14 +76,24 @@ import {
   getRootNode,
   getSubtreeIds,
   getVisibleDfsOrder,
+  nodesExpandedToDepth,
 } from "@/lib/tree";
 import { decodeSharedDocument } from "@/lib/share";
 import { parseImportJson } from "@/lib/validation";
+import { appearanceFrom, preserveDocumentDesign } from "@/lib/appearance";
+import { ensureDocumentFont } from "@/lib/fonts";
 import type {
+  InkData,
+  InkStroke,
+  InkSettings,
+  InkTool,
+  InkObject,
+  PaperSpec,
   BranchSide,
   Edge,
   LayoutMode,
   MindMapDocument,
+  MindMapAppearance,
   MindMapNode,
   MindMapNodeData,
   MindMapRelation,
@@ -106,6 +131,8 @@ let lastSaveErrorAt = 0;
 let layoutRuntime: LayoutRuntime;
 
 export type HistoryEntry = {
+  ink?: InkData;
+  boardMode?: "map" | "blank";
   layoutMode?: LayoutMode;
   nodes: MindMapNode[];
   edges: Edge[];
@@ -132,6 +159,30 @@ export type MindMapState = {
   nodes: MindMapNode[];
   edges: Edge[];
   relations: MindMapRelation[];
+
+  ink: InkData;
+  boardMode: "map" | "blank";
+  inkTool: InkTool;
+  inkSettings: InkSettings;
+  inkGestureActive: boolean;
+  selectedInkId: string | null;
+  selectedInkIds: string[];
+  selectInk: (id: string | null) => void;
+  selectInkItems: (ids: string[]) => void;
+  replaceInkItems: (items: InkItem[]) => boolean;
+  addInkObject: (item: InkObject) => void;
+  updateInkItem: (
+    id: string,
+    patch: Partial<InkObject> | Partial<InkStroke>,
+  ) => void;
+  reorderInk: (id: string, front: boolean) => void;
+  setInkPaper: (paper: PaperSpec) => void;
+  setInkTool: (tool: InkTool) => void;
+  setInkSettings: (patch: Partial<InkSettings>) => void;
+  createInkBoard: () => void;
+  addInkStroke: (stroke: InkStroke) => void;
+  eraseInkStrokes: (ids: string[]) => void;
+  clearInk: () => void;
 
   // ── Selection / editing ──
   selectedNodeId: string | null; // primary selection (inspector / single-node UI)
@@ -235,6 +286,9 @@ export type MindMapState = {
   promoteNodeToMap: (nodeId: string) => void;
   openLinkedDoc: (docId: string, nodeId?: string) => void;
   toggleCollapse: (nodeId: string) => void;
+  collapseAll: () => void;
+  expandAll: () => void;
+  expandToDepth: (depth: number) => void;
   setNodeSide: (nodeId: string, side: BranchSide | undefined) => void;
   selectNode: (nodeId: string | null) => void;
   toggleNodeSelection: (nodeId: string) => void;
@@ -296,6 +350,7 @@ export type MindMapState = {
   importOutline: (text: string) => boolean;
   exportMarkdown: () => string;
   exportOutlineText: () => string;
+  renderImage: (format: "png" | "svg") => Promise<string>;
   exportImage: (format: "png" | "svg") => Promise<void>;
 
   // ── UI actions ──
@@ -364,6 +419,16 @@ function applyThemeClass(theme: MindMapTheme) {
   root.style.colorScheme = dark ? "dark" : "light";
 }
 
+function activateAppearance(
+  doc: MindMapDocument,
+  fallback: unknown,
+): MindMapAppearance {
+  const appearance = appearanceFrom(doc.appearance ?? fallback);
+  applyThemeClass(appearance.theme);
+  applyAccentAttr(appearance.accent);
+  return appearance;
+}
+
 function makeDocument(
   title: string,
   nodes: MindMapNode[],
@@ -413,7 +478,75 @@ function reconcileEdges(nodes: MindMapNode[], edges: Edge[]): Edge[] {
   );
 }
 
+let imageQueue: Promise<unknown> = Promise.resolve();
+
 export const useMindMapStore = create<MindMapState>((set, get) => {
+  function setAppearance(patch: Partial<MindMapAppearance>) {
+    const state = get();
+    if (
+      Object.entries(patch).every(
+        ([key, value]) =>
+          JSON.stringify(state[key as keyof MindMapAppearance]) ===
+          JSON.stringify(value),
+      )
+    )
+      return;
+    const appearance = appearanceFrom({ ...state, ...patch });
+    set({
+      ...patch,
+      documents: preserveDocumentDesign(state.documents, state).map((doc) =>
+        doc.id === state.activeDocumentId
+          ? { ...doc, appearance, updatedAt: nowIso() }
+          : doc,
+      ),
+      saveStatus: "idle",
+      revision: state.revision + 1,
+    });
+  }
+  function inkFor(doc: MindMapDocument) {
+    return {
+      ink: doc.ink ?? EMPTY_INK,
+      boardMode: doc.boardMode ?? ("map" as "map" | "blank"),
+      inkSettings: doc.inkSettings ?? DEFAULT_INK_SETTINGS,
+      inkTool:
+        doc.boardMode === "blank" ? ("pen" as InkTool) : ("node" as InkTool),
+      inkGestureActive: false,
+      selectedInkId: null,
+      selectedInkIds: [],
+    };
+  }
+  function inkSelectionFor(ink: InkData) {
+    const state = get(),
+      surviving = new Set(inkItems(ink).map((s) => s.id));
+    const ids = state.selectedInkIds.length
+      ? state.selectedInkIds
+      : state.selectedInkId
+        ? [state.selectedInkId]
+        : [];
+    const selectedInkIds = ids.filter((id) => surviving.has(id));
+    return { selectedInkIds, selectedInkId: selectedInkIds[0] ?? null };
+  }
+  function commitInk(ink: InkData) {
+    // References remain immutable; history shares old stroke geometry instead
+    // of copying every sample on each pen movement or node edit.
+    layoutRuntime.cancel(true);
+    const state = get();
+    const entry: HistoryEntry = {
+      nodes: state.nodes,
+      edges: state.edges,
+      relations: state.relations,
+      layoutMode: state.activeLayoutMode,
+      ink: state.ink,
+      boardMode: state.boardMode,
+    };
+    set({
+      ink,
+      ...inkSelectionFor(ink),
+      history: [...state.history, entry].slice(-HISTORY_LIMIT),
+      future: [],
+    });
+    syncActiveDocument(get().nodes, get().edges);
+  }
   // Write the live nodes/edges back into the active document and mark dirty.
   // Relations referencing deleted nodes are pruned here — every node mutation
   // funnels through this, so it's the single cleanup choke point.
@@ -435,7 +568,11 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
             nodes,
             edges,
             relations,
+            ink: get().ink,
+            boardMode: get().boardMode,
+            inkSettings: get().inkSettings,
             layoutMode: get().activeLayoutMode,
+            appearance: appearanceFrom(get()),
             updatedAt: touch ? nowIso() : d.updatedAt,
           }
         : d,
@@ -486,6 +623,103 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
     syncActiveDocument(next.nodes, next.edges);
   }
 
+  // Keep transient editing/selection state attached only to visible nodes.
+  // A global view preset exits branch focus without moving the camera.
+  function preserveCanvasFocus(
+    nodes: MindMapNode[],
+    visible: (id: string | null) => boolean,
+  ) {
+    if (typeof document === "undefined") return;
+    const active = document.activeElement;
+    const focusedNode = active?.closest<HTMLElement>(".react-flow__node");
+    const focusedId = focusedNode?.dataset.id;
+    const canvas = focusedNode?.closest<HTMLElement>('[data-mindmap-canvas="true"]');
+    if (!focusedId || !canvas || visible(focusedId)) return;
+    const nextById = getNodeMap(nodes), previousById = getNodeMap(get().nodes);
+    const ancestors: string[] = [], seen = new Set<string>();
+    let id: string | null = focusedId;
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      ancestors.push(id);
+      const node: MindMapNode | undefined = nextById.get(id) ?? previousById.get(id);
+      id = node?.data.parentId ?? null;
+    }
+    requestAnimationFrame(() => {
+      if (!canvas.isConnected) return;
+      const currentFocus = document.activeElement;
+      // A toolbar/dialog or later deliberate focus change owns its focus.
+      if (currentFocus !== document.body && currentFocus !== active && !focusedNode?.contains(currentFocus)) return;
+      const state = get(), hidden = getHiddenNodeIds(state.nodes);
+      const currentIds = new Set(state.nodes.map(node => node.id));
+      const focusIds = state.focusModeNodeId ? new Set(getSubtreeIds(state.nodes, state.focusModeNodeId)) : null;
+      const stillVisible = (nodeId: string) => currentIds.has(nodeId) && !hidden.has(nodeId) && (!focusIds || focusIds.has(nodeId));
+      if (currentFocus === active && stillVisible(focusedId)) return;
+      const rendered = Array.from(canvas.querySelectorAll<HTMLElement>(".react-flow__node"));
+      const target = ancestors.map(nodeId => rendered.find(element => element.dataset.id === nodeId && stillVisible(nodeId))).find(Boolean)
+        ?? rendered.find(element => !!element.dataset.id && stillVisible(element.dataset.id))
+        ?? canvas.querySelector<HTMLElement>(".react-flow__pane")
+        ?? canvas;
+      if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+      target.focus({ preventScroll: true });
+    });
+  }
+
+  function visibleState(
+    nodes: MindMapNode[],
+    relations = get().relations,
+    resetFocus = false,
+  ): Partial<MindMapState> {
+    const state = get(), hidden = getHiddenNodeIds(nodes);
+    const existing = new Set(nodes.map(node => node.id));
+    const focusModeNodeId = resetFocus || !state.focusModeNodeId || hidden.has(state.focusModeNodeId) || !existing.has(state.focusModeNodeId)
+      ? null : state.focusModeNodeId;
+    const focusIds = focusModeNodeId ? new Set(getSubtreeIds(nodes, focusModeNodeId)) : null;
+    const visible = (id: string | null) => !!id && existing.has(id) && !hidden.has(id) && (!focusIds || focusIds.has(id));
+    preserveCanvasFocus(nodes, visible);
+    const selectedNodeIds = [...new Set(state.selectedNodeIds.length ? state.selectedNodeIds : state.selectedNodeId ? [state.selectedNodeId] : [])].filter(visible);
+    const selectedNodeId = visible(state.selectedNodeId) && selectedNodeIds.includes(state.selectedNodeId!)
+      ? state.selectedNodeId : selectedNodeIds.at(-1) ?? null;
+    const editingNodeId = visible(state.editingNodeId) ? state.editingNodeId : null;
+    const selectedRelation = relations.find(relation => relation.id === state.selectedRelationId);
+    return {
+      selectedNodeIds,
+      selectedNodeId,
+      editingNodeId,
+      editSeed: editingNodeId ? state.editSeed : null,
+      selectedRelationId: selectedRelation && visible(selectedRelation.source) && visible(selectedRelation.target) ? selectedRelation.id : null,
+      contextMenu: state.contextMenu && visible(state.contextMenu.nodeId) ? state.contextMenu : null,
+      dropTargetId: visible(state.dropTargetId) ? state.dropTargetId : null,
+      dropPendingId: visible(state.dropPendingId) ? state.dropPendingId : null,
+      focusModeNodeId,
+      mobileSheetOpen: state.mobileSheetOpen && !!selectedNodeId,
+      presentationIndex: Math.min(state.presentationIndex, Math.max(0, getVisibleDfsOrder(nodes).length - 1)),
+    };
+  }
+
+  function setViewDepth(depth: number | null) {
+    const state = get();
+    if (state.inkGestureActive) return;
+    const nodes = nodesExpandedToDepth(state.nodes, depth);
+    if (nodes === state.nodes) {
+      set(visibleState(nodes, state.relations, true));
+      return;
+    }
+    // View changes get one undo entry, retain coordinates and viewport, and
+    // route links against the new visibility after any measurement updates.
+    layoutRuntime.begin("view");
+    layoutRuntime.record({ ...state, nodes });
+    set({ nodes, ...visibleState(nodes, state.relations, true) });
+    syncActiveDocument(nodes, state.edges);
+  }
+
+  function visibleDropTarget(id: string | null): string | null {
+    if (!id) return null;
+    const { nodes, focusModeNodeId } = get();
+    if (!nodes.some(node => node.id === id) || getHiddenNodeIds(nodes).has(id)) return null;
+    if (focusModeNodeId && !getSubtreeIds(nodes, focusModeNodeId).includes(id)) return null;
+    return id;
+  }
+
   function focusSoon(nodeId: string) {
     // Wait a frame so React Flow has the node mounted, then center on it.
     if (typeof window === "undefined") return;
@@ -511,6 +745,219 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
     nodes: [],
     edges: [],
     relations: [],
+
+    ink: EMPTY_INK,
+    boardMode: "map",
+    inkTool: "node",
+    inkSettings: DEFAULT_INK_SETTINGS,
+    inkGestureActive: false,
+    selectedInkId: null,
+    selectedInkIds: [],
+    selectInk: (id) =>
+      set({ selectedInkId: id, selectedInkIds: id ? [id] : [] }),
+    selectInkItems: (ids) => {
+      const existing = new Set(inkItems(get().ink).map((s) => s.id));
+      const selectedInkIds = [...new Set(ids)].filter((id) => existing.has(id));
+      set({ selectedInkId: selectedInkIds[0] ?? null, selectedInkIds });
+    },
+    replaceInkItems: (items) => {
+      const ink = get().ink;
+      const previous = inkItems(ink);
+      if (
+        items.length === previous.length &&
+        items.every((item, i) => item === previous[i])
+      )
+        return false;
+      const next: InkData = {
+        ...ink,
+        strokes: items.filter(isStroke),
+        objects: items.filter((s): s is InkObject => !isStroke(s)),
+        order: items.map((s) => s.id),
+      };
+      next.version = inkVersion(next);
+      const checked = validateInk(next);
+      if (!checked.ok) {
+        get().addToast(checked.error, "error");
+        return false;
+      }
+      commitInk(next);
+      set({ freshDocumentId: null });
+      return true;
+    },
+    addInkObject: (item) => {
+      const ink = get().ink;
+      if ((ink.objects?.length ?? 0) >= 1000) {
+        get().addToast(
+          "그림·라벨 한도에 도달했습니다. JSON으로 보관하세요.",
+          "error",
+        );
+        return;
+      }
+      const next: InkData = {
+        ...ink,
+        version: inkVersion(ink),
+        objects: [...(ink.objects ?? []), item],
+        order: [...inkItems(ink).map((s) => s.id), item.id],
+      };
+      if (!validateInk(next).ok) return;
+      commitInk(next);
+      set({
+        freshDocumentId: null,
+        selectedInkId: item.id,
+        selectedInkIds: [item.id],
+      });
+    },
+    updateInkItem: (id, patch) => {
+      const ink = get().ink,
+        item = inkItems(ink).find((s) => s.id === id);
+      if (
+        !item ||
+        JSON.stringify({ ...item, ...patch }) === JSON.stringify(item)
+      )
+        return;
+      const next: InkData = {
+        ...ink,
+        version: inkVersion(ink),
+        strokes: ink.strokes.map((s) =>
+          s.id === id ? ({ ...s, ...patch } as InkStroke) : s,
+        ),
+        objects: ink.objects?.map((s) =>
+          s.id === id ? ({ ...s, ...patch } as InkObject) : s,
+        ),
+      };
+      next.version = inkVersion(next);
+      if (validateInk(next).ok) commitInk(next);
+    },
+    reorderInk: (id, front) => {
+      const ink = get().ink,
+        order = inkItems(ink).map((s) => s.id);
+      if (!order.includes(id)) return;
+      const rest = order.filter((i) => i !== id),
+        next = front ? [...rest, id] : [id, ...rest];
+      if (next.join() !== order.join())
+        commitInk({ ...ink, version: inkVersion(ink), order: next });
+    },
+    setInkPaper: (paper) => {
+      if (
+        !validPaper(paper) ||
+        JSON.stringify(get().ink.paper) === JSON.stringify(paper)
+      )
+        return;
+      commitInk({
+        ...get().ink,
+        version: inkVersion(get().ink),
+        paper,
+      });
+      set({ freshDocumentId: null });
+    },
+    setInkTool: (inkTool) => {
+      if (get().inkGestureActive) return;
+      set({
+        inkTool,
+        editingNodeId: null,
+        contextMenu: null,
+        connectMode: false,
+        mobileSheetOpen: false,
+      });
+      if (inkTool !== "node") set({ inspectorOpen: false });
+    },
+    setInkSettings: (patch) => {
+      const inkSettings = { ...get().inkSettings, ...patch };
+      if (!validInkSettings(inkSettings)) return;
+      set({ inkSettings });
+      syncActiveDocument(get().nodes, get().edges);
+    },
+    createInkBoard: () => {
+      get().discardFreshDocument();
+      const doc = makeDocument("새 손그림 보드", [], []);
+      doc.boardMode = "blank";
+      doc.ink = { version: 2, strokes: [], paper: { ...DEFAULT_PAPER } };
+      doc.inkSettings = { ...DEFAULT_INK_SETTINGS };
+      doc.appearance = appearanceFrom(get());
+      set((s) => ({
+        documents: [doc, ...s.documents],
+        activeDocumentId: doc.id,
+        freshDocumentId: doc.id,
+        nodes: [],
+        edges: [],
+        relations: [],
+        ...inkFor(doc),
+        ...selectionFor(null),
+        editingNodeId: null,
+        selectedRelationId: null,
+        focusModeNodeId: null,
+        connectMode: false,
+        history: [],
+        future: [],
+        revision: s.revision + 1,
+        saveStatus: "idle",
+        dialog: null,
+        mobileDrawerOpen: false,
+        inspectorOpen: false,
+      }));
+      get().flow?.setViewport({ x: 0, y: 0, zoom: 1 });
+      get().addToast("빈 보드에 직접 그려보세요", "success");
+    },
+    addInkStroke: (stroke) => {
+      const state = get();
+      const checked = validateInk({
+        version: inkVersion({ version: 2, strokes: [stroke] }),
+        strokes: [stroke],
+      });
+      if (!checked.ok || inkItems(state.ink).some((s) => s.id === stroke.id))
+        return;
+      if (
+        state.ink.strokes.length >= MAX_INK_STROKES ||
+        state.ink.strokes.reduce((n, s) => n + s.points.length, 0) +
+          stroke.points.length >
+          MAX_INK_POINTS
+      ) {
+        get().addToast(
+          "잉크 용량 한도에 도달했습니다. JSON으로 보관하고 새 보드에서 이어가세요.",
+          "error",
+        );
+        return;
+      }
+      const next: InkData = {
+        ...state.ink,
+        strokes: [...state.ink.strokes, checked.ink.strokes[0]],
+        order: [...inkItems(state.ink).map((s) => s.id), stroke.id],
+      };
+      next.version = inkVersion(next);
+      const complete = validateInk(next);
+      if (!complete.ok) {
+        get().addToast(complete.error, "error");
+        return;
+      }
+      commitInk(next);
+      set({ freshDocumentId: null });
+    },
+    eraseInkStrokes: (ids) => {
+      const removed = new Set(ids),
+        ink = get().ink;
+      const strokes = ink.strokes.filter((s) => !removed.has(s.id));
+      const objects = ink.objects?.filter((s) => !removed.has(s.id));
+      if (
+        strokes.length !== ink.strokes.length ||
+        objects?.length !== ink.objects?.length
+      )
+        commitInk({
+          ...ink,
+          strokes,
+          objects,
+          order: inkItems(ink)
+            .map((s) => s.id)
+            .filter((id) => !removed.has(id)),
+        });
+    },
+    clearInk: () => {
+      if (!inkItems(get().ink).length) return;
+      commitInk({ ...get().ink, strokes: [], objects: [], order: [] });
+      get().addToast(
+        "잉크를 지웠습니다. 실행 취소로 복원할 수 있습니다.",
+        "info",
+      );
+    },
 
     selectedNodeId: null,
     selectedNodeIds: [],
@@ -604,10 +1051,12 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
               })(),
             )
           : blankRootDocument();
+      doc.appearance = appearanceFrom(get());
       set((s) => ({
         documents: [doc, ...s.documents],
         activeDocumentId: doc.id,
         freshDocumentId: doc.id,
+        ...inkFor(doc),
         nodes: doc.nodes,
         edges: doc.edges,
         relations: [],
@@ -635,7 +1084,8 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       if (!freshDocumentId) return;
       set({ freshDocumentId: null });
       const doc = documents.find((d) => d.id === freshDocumentId);
-      if (!doc || doc.updatedAt !== doc.createdAt || documents.length < 2) return;
+      if (!doc || doc.updatedAt !== doc.createdAt || documents.length < 2)
+        return;
       const rest = documents.filter((d) => d.id !== doc.id);
       if (activeDocumentId !== doc.id) {
         set((s) => ({ documents: rest, revision: s.revision + 1 }));
@@ -645,11 +1095,13 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       set((s) => ({
         documents: rest,
         activeDocumentId: next.id,
+        ...inkFor(next),
         nodes: next.nodes,
         edges: next.edges,
         relations: next.relations ?? [],
         selectedRelationId: null,
         activeLayoutMode: next.layoutMode ?? "right-tree",
+        ...activateAppearance(next, get()),
         ...selectionFor(getRootNode(next.nodes)?.id ?? null),
         editingNodeId: null,
         history: [],
@@ -667,9 +1119,13 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         src.nodes.map(cloneNode),
         src.edges.map((e) => ({ ...e })),
       );
+      copy.ink = src.ink;
+      copy.boardMode = src.boardMode;
+      copy.inkSettings = src.inkSettings;
       copy.relations = (src.relations ?? []).map((r) => ({ ...r }));
       copy.layoutMode = src.layoutMode;
       copy.viewport = src.viewport ? { ...src.viewport } : undefined;
+      copy.appearance = appearanceFrom(src.appearance ?? get());
       set((s) => ({
         documents: [copy, ...s.documents],
         revision: s.revision + 1,
@@ -689,6 +1145,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       set((s) => ({
         documents: nextDocs,
         activeDocumentId: wasActive ? nextDocs[0].id : s.activeDocumentId,
+        ...(wasActive ? inkFor(nextDocs[0]) : {}),
         nodes: wasActive ? nextDocs[0].nodes : s.nodes,
         edges: wasActive ? nextDocs[0].edges : s.edges,
         relations: wasActive ? (nextDocs[0].relations ?? []) : s.relations,
@@ -699,6 +1156,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         ...(wasActive
           ? selectionFor(getRootNode(nextDocs[0].nodes)?.id ?? null)
           : {}),
+        ...(wasActive ? activateAppearance(nextDocs[0], get()) : {}),
         history: wasActive ? [] : s.history,
         future: wasActive ? [] : s.future,
         revision: s.revision + 1,
@@ -734,6 +1192,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       if (!doc) return;
       set((s) => ({
         activeDocumentId: documentId,
+        ...inkFor(doc),
         nodes: doc.nodes,
         edges: doc.edges,
         relations: doc.relations ?? [],
@@ -741,6 +1200,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         connectMode: false,
         focusModeNodeId: null,
         activeLayoutMode: doc.layoutMode ?? "right-tree",
+        ...activateAppearance(doc, get()),
         ...selectionFor(getRootNode(doc.nodes)?.id ?? null),
         editingNodeId: null,
         history: [],
@@ -768,29 +1228,16 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
             ? ws.activeDocumentId
             : documents[0].id;
         const active = documents.find((d) => d.id === activeId)!;
-        applyThemeClass(ws.theme);
-        applyAccentAttr(ws.accent ?? DEFAULT_ACCENT);
         set({
           documents,
           activeDocumentId: activeId,
+          ...inkFor(active),
           nodes: active.nodes,
           edges: active.edges,
           relations: active.relations ?? [],
           activeLayoutMode: active.layoutMode ?? "right-tree",
           ...selectionFor(getRootNode(active.nodes)?.id ?? null),
-          theme: ws.theme,
-          font: ws.font ?? DEFAULT_FONT,
-          nodeStyle: ws.nodeStyle ?? DEFAULT_NODE_STYLE,
-          levelFontSizes: ws.levelFontSizes ?? [...DEFAULT_LEVEL_FONT_SIZES],
-          edgeStyle: ws.edgeStyle ?? "curved",
-          edgeAnimated: ws.edgeAnimated ?? false,
-          edgeWidth: ws.edgeWidth ?? 2,
-          edgeColorMode: ws.edgeColorMode ?? "default",
-          edgeLine: ws.edgeLine ?? DEFAULT_EDGE_LINE,
-          nodeTint: ws.nodeTint ?? false,
-          canvasBg: ws.canvasBg ?? DEFAULT_CANVAS_BG,
-          accent: ws.accent ?? DEFAULT_ACCENT,
-          rainbowBranches: ws.rainbowBranches ?? false,
+          ...activateAppearance(active, ws),
           sidebarCollapsed: ws.sidebarCollapsed,
           inspectorOpen: ws.inspectorOpen,
           hydrated: true,
@@ -804,6 +1251,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         set({
           documents: [sample],
           activeDocumentId: sample.id,
+          ...inkFor(sample),
           nodes: sample.nodes,
           edges: sample.edges,
           relations: [],
@@ -911,8 +1359,13 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
               siblings[siblings.length - 1].position.x < parent.position.x);
           // Bidirectional maps grow first-level branches on the lighter side
           // of the central topic, so the map stays balanced as it grows.
-          if (parent.data.isRoot && get().activeLayoutMode === "bidirectional") {
-            const onLeft = siblings.filter((n) => n.position.x < parent.position.x);
+          if (
+            parent.data.isRoot &&
+            get().activeLayoutMode === "bidirectional"
+          ) {
+            const onLeft = siblings.filter(
+              (n) => n.position.x < parent.position.x,
+            );
             left = onLeft.length < siblings.length - onLeft.length;
             siblings = left
               ? onLeft
@@ -1205,6 +1658,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         laid,
         buildEdgesFromNodes(laid),
       );
+      newDoc.appearance = appearanceFrom(get());
 
       // Update the current document: drop the moved descendants and turn the
       // node into a portal linking to the new map.
@@ -1256,6 +1710,14 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         ),
         edges: eds,
       }));
+      set(visibleState(get().nodes));
+    },
+
+    collapseAll: () => setViewDepth(0),
+    expandAll: () => setViewDepth(null),
+    expandToDepth: (depth) => {
+      if (!Number.isFinite(depth) || depth < 0) return;
+      setViewDepth(Math.floor(depth));
     },
 
     // Set a first-level branch's direction and re-run the bidirectional layout
@@ -1369,8 +1831,10 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       });
     },
 
-    setDropTargetId: (id) => set({ dropTargetId: id }),
-    setDropPendingId: (id) => set({ dropPendingId: id }),
+    // A delayed drag dwell callback must not re-arm a node hidden by a view
+    // change (or deleted while the callback was pending).
+    setDropTargetId: (id) => set({ dropTargetId: visibleDropTarget(id) }),
+    setDropPendingId: (id) => set({ dropPendingId: visibleDropTarget(id) }),
 
     // Re-parent a node onto a new parent (drag & drop). History is captured by
     // the drag start, so this mutation doesn't push its own history entry.
@@ -1440,6 +1904,8 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
           minute: "2-digit",
         }),
         createdAt: nowIso(),
+        ink: get().ink,
+        boardMode: get().boardMode,
         layoutMode: get().activeLayoutMode,
         nodes: nodes.map(cloneNode),
         edges: edges.map((e) => ({ ...e })),
@@ -1464,6 +1930,9 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       if (!snap) return;
       layoutRuntime.begin("restore");
       const restored = {
+        ink: snap.ink ?? EMPTY_INK,
+        boardMode:
+          snap.boardMode ?? doc?.boardMode ?? ("map" as "map" | "blank"),
         nodes: snap.nodes.map(cloneNode),
         edges: snap.edges.map((e) => ({ ...e })),
         relations: (snap.relations ?? []).map((r) => ({ ...r })),
@@ -1473,6 +1942,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       layoutRuntime.record({ ...get(), ...restored });
       set({
         ...restored,
+        ...inkSelectionFor(restored.ink),
         ...selectionFor(getRootNode(snap.nodes)?.id ?? null),
         focusModeNodeId: null,
         dialog: null,
@@ -1761,15 +2231,35 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
             .filter((e) => !e.hidden)
             .map((e) => e.id),
         );
+        const inkRect = inkBounds(get().ink);
+        if (inkRect) bounds = bounds ? union(bounds, inkRect) : inkRect;
         for (const [id, route] of Object.entries(get().layoutRoutes))
           if (displayedEdges.has(id)) bounds = union(bounds, route.bounds);
-        if (!bounds || !canvasRect) return;
-        const top = isCompact ? 16 : 24;
+        if (!canvasRect) return;
+        if (!bounds) {
+          flow.setViewport({
+            x: canvasRect.width / 2,
+            y: canvasRect.height / 2,
+            zoom: 1,
+          });
+          return;
+        }
+        let top = isCompact ? 16 : 24;
         if (isCompact) {
           left = 16;
           right = 16;
           bottom = 16;
         }
+        const inkToolbar = canvas
+          ?.querySelector<HTMLElement>("[data-ink-toolbar]")
+          ?.getBoundingClientRect();
+        if (inkToolbar)
+          bottom = Math.max(bottom, canvasRect.bottom - inkToolbar.top + 16);
+        const inkModeBar = canvas
+          ?.querySelector<HTMLElement>("[data-ink-modebar]")
+          ?.getBoundingClientRect();
+        if (inkModeBar && !inkToolbar)
+          top = Math.max(top, inkModeBar.bottom - canvasRect.top + 16);
         const width = Math.max(1, canvasRect.width - left - right);
         const height = Math.max(1, canvasRect.height - top - bottom);
         const natural =
@@ -1777,7 +2267,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
             width / Math.max(1, bounds.width),
             height / Math.max(1, bounds.height),
           ) * 0.9;
-        const min = isCompact && natural >= 0.35 ? 0.35 : 0.15;
+        const min = isCompact && natural >= 0.35 ? 0.35 : 0.0001;
         const zoom = Math.max(min, Math.min(1.2, natural));
         flow.setViewport(
           {
@@ -1892,50 +2382,64 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
     },
 
     undo: () => {
+      if (get().inkGestureActive) return;
       layoutRuntime.cancel(true);
       const { history, nodes, edges, relations } = get();
       if (history.length === 0) return;
       const prev = history[history.length - 1];
       const current: HistoryEntry = {
+        ink: get().ink,
+        boardMode: get().boardMode,
         layoutMode: get().activeLayoutMode,
         nodes: nodes.map(cloneNode),
         edges: edges.map((e) => ({ ...e })),
         relations: relations.map((r) => ({ ...r })),
       };
       set((s) => ({
+        ink: prev.ink ?? EMPTY_INK,
+        ...inkSelectionFor(prev.ink ?? EMPTY_INK),
+        boardMode: prev.boardMode ?? get().boardMode,
         nodes: prev.nodes,
         activeLayoutMode: prev.layoutMode ?? "right-tree",
         edges: prev.edges,
         relations: prev.relations ?? [],
         history: history.slice(0, -1),
         future: [current, ...s.future].slice(0, HISTORY_LIMIT),
+        ...visibleState(prev.nodes, prev.relations ?? []),
       }));
       syncActiveDocument(prev.nodes, prev.edges);
-      layoutRuntime.cancel(true);
+      layoutRuntime.restorePositions();
       layoutRuntime.queue({ routingOnly: true });
     },
 
     redo: () => {
+      if (get().inkGestureActive) return;
       layoutRuntime.cancel(true);
       const { future, nodes, edges, relations } = get();
       if (future.length === 0) return;
       const nextEntry = future[0];
       const current: HistoryEntry = {
+        ink: get().ink,
+        boardMode: get().boardMode,
         layoutMode: get().activeLayoutMode,
         nodes: nodes.map(cloneNode),
         edges: edges.map((e) => ({ ...e })),
         relations: relations.map((r) => ({ ...r })),
       };
       set((s) => ({
+        ink: nextEntry.ink ?? EMPTY_INK,
+        ...inkSelectionFor(nextEntry.ink ?? EMPTY_INK),
+        boardMode: nextEntry.boardMode ?? get().boardMode,
         nodes: nextEntry.nodes,
         activeLayoutMode: nextEntry.layoutMode ?? "right-tree",
         edges: nextEntry.edges,
         relations: nextEntry.relations ?? [],
         history: [...s.history, current].slice(-HISTORY_LIMIT),
         future: future.slice(1),
+        ...visibleState(nextEntry.nodes, nextEntry.relations ?? []),
       }));
       syncActiveDocument(nextEntry.nodes, nextEntry.edges);
-      layoutRuntime.cancel(true);
+      layoutRuntime.restorePositions();
       layoutRuntime.queue({ routingOnly: true });
     },
 
@@ -1944,7 +2448,14 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       const { documents, activeDocumentId } = get();
       const doc = documents.find((d) => d.id === activeDocumentId);
       if (!doc) return "";
-      return exportDocumentJson(doc);
+      return exportDocumentJson({
+        ...doc,
+        nodes: get().nodes,
+        edges: get().edges,
+        relations: get().relations,
+        layoutMode: get().activeLayoutMode,
+        appearance: appearanceFrom(get()),
+      });
     },
 
     importJson: (json) => {
@@ -1960,17 +2471,46 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
           ? result.document.edges
           : buildEdgesFromNodes(result.document.nodes),
       );
+      doc.ink = result.document.ink;
+      doc.boardMode = result.document.boardMode;
+      doc.inkSettings = result.document.inkSettings;
       doc.viewport = result.document.viewport;
       doc.layoutMode = result.document.layoutMode;
       doc.relations = result.document.relations ?? [];
+      doc.appearance = result.document.appearance;
+      doc.snapshots = result.document.snapshots;
+      doc.pinned = result.document.pinned;
       set((s) => ({
-        documents: [doc, ...s.documents],
+        // Imported node IDs may match the current map, but this is a new
+        // document. None of the old map's temporary view/edit context follows.
+        focusModeNodeId: null,
+        presentationMode: false,
+        presentationIndex: 0,
+        connectMode: false,
+        dropTargetId: null,
+        dropPendingId: null,
+        contextMenu: null,
+        editSeed: null,
+        searchOpen: false,
+        searchQuery: "",
+        searchTypes: [],
+        searchStatuses: [],
+        commandPaletteOpen: false,
+        mobileDrawerOpen: false,
+        mobileMoreOpen: false,
+        mobileSheetOpen: false,
+        tutorialStep: null,
+        documents: [doc, ...preserveDocumentDesign(s.documents, s)],
         activeDocumentId: doc.id,
+        freshDocumentId: null,
+        ...inkFor(doc),
         nodes: doc.nodes,
         edges: doc.edges,
         relations: doc.relations ?? [],
         selectedRelationId: null,
         activeLayoutMode: doc.layoutMode ?? "right-tree",
+        ...activateAppearance(doc, get()),
+        editingNodeId: null,
         ...selectionFor(getRootNode(doc.nodes)?.id ?? null),
         history: [],
         future: [],
@@ -1999,11 +2539,13 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
           : buildEdgesFromNodes(result.document.nodes),
       );
       doc.relations = result.document.relations ?? [];
+      doc.appearance = appearanceFrom(get());
       // Preserve the sharer's layout so edge-face routing matches immediately.
       if (result.layoutMode) doc.layoutMode = result.layoutMode;
       set((s) => ({
         documents: [doc, ...s.documents],
         activeDocumentId: doc.id,
+        ...inkFor(doc),
         nodes: doc.nodes,
         edges: doc.edges,
         relations: doc.relations ?? [],
@@ -2027,9 +2569,11 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         return false;
       }
       const doc = makeDocument(result.title, result.nodes, result.edges);
+      doc.appearance = appearanceFrom(get());
       set((s) => ({
         documents: [doc, ...s.documents],
         activeDocumentId: doc.id,
+        ...inkFor(doc),
         nodes: doc.nodes,
         edges: doc.edges,
         relations: [],
@@ -2067,17 +2611,51 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       return doc ? exportOutlineText(doc) : "";
     },
 
-    // Generate a PNG/SVG of the current map and download it directly.
-    exportImage: async (format) => {
-      const { documents, activeDocumentId } = get();
-      const doc = documents.find((d) => d.id === activeDocumentId);
-      try {
+    // Both dialog previews and direct downloads use this same settled graph.
+    renderImage: async (format) => {
+      if (get().inkGestureActive)
+        throw new Error("획을 마친 뒤 이미지를 저장하세요.");
+      const id = get().activeDocumentId;
+      const checkDocument = () => {
+        if (id !== get().activeDocumentId)
+          throw new Error(
+            "문서가 바뀌었습니다. 현재 문서에서 다시 저장하세요.",
+          );
+      };
+      // html-to-image temporarily changes live edge SVGs. Serialize captures
+      // so rapid tab changes / repeated saves cannot restore each other's DOM.
+      const task = imageQueue.then(async () => {
+        checkDocument();
+        await ensureDocumentFont(
+          get().font,
+          get()
+            .nodes.map((n) => n.data.label)
+            .join(" "),
+        );
+        // FontFaceSet completion precedes ResizeObserver / React Flow measurement.
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
         await get().settleLayout();
+        checkDocument();
         const url = await renderCanvasImage(
           get().nodes,
           format,
           Object.values(get().layoutRoutes),
+          get().ink,
         );
+        checkDocument();
+        return url;
+      });
+      imageQueue = task.catch(() => undefined);
+      return task;
+    },
+
+    exportImage: async (format) => {
+      const { documents, activeDocumentId } = get();
+      const doc = documents.find((d) => d.id === activeDocumentId);
+      try {
+        const url = await get().renderImage(format);
         const name = `${safeFileName(doc?.title ?? "mindbranch")}.${format}`;
         const a = document.createElement("a");
         a.href = url;
@@ -2085,7 +2663,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        get().addToast(`${name} 저장됨`, "success");
+        get().addToast(`${name} 다운로드를 시작했습니다`, "success");
       } catch (e) {
         get().addToast(
           e instanceof Error ? e.message : "이미지 저장에 실패했습니다",
@@ -2104,24 +2682,18 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
 
     setTheme: (theme) => {
       applyThemeClass(theme);
-      set((s) => ({ theme, revision: s.revision + 1 }));
+      setAppearance({ theme });
     },
 
-    setFont: (font) => set((s) => ({ font, revision: s.revision + 1 })),
+    setFont: (font) => setAppearance({ font }),
 
-    setNodeStyle: (nodeStyle) =>
-      set((s) => ({ nodeStyle, revision: s.revision + 1 })),
+    setNodeStyle: (nodeStyle) => setAppearance({ nodeStyle }),
 
-    setEdgeStyle: (edgeStyle) =>
-      set((s) => ({ edgeStyle, revision: s.revision + 1 })),
-    setEdgeAnimated: (edgeAnimated) =>
-      set((s) => ({ edgeAnimated, revision: s.revision + 1 })),
-    setEdgeWidth: (edgeWidth) =>
-      set((s) => ({ edgeWidth, revision: s.revision + 1 })),
-    setEdgeColorMode: (edgeColorMode) =>
-      set((s) => ({ edgeColorMode, revision: s.revision + 1 })),
-    setEdgeLine: (edgeLine) =>
-      set((s) => ({ edgeLine, revision: s.revision + 1 })),
+    setEdgeStyle: (edgeStyle) => setAppearance({ edgeStyle }),
+    setEdgeAnimated: (edgeAnimated) => setAppearance({ edgeAnimated }),
+    setEdgeWidth: (edgeWidth) => setAppearance({ edgeWidth }),
+    setEdgeColorMode: (edgeColorMode) => setAppearance({ edgeColorMode }),
+    setEdgeLine: (edgeLine) => setAppearance({ edgeLine }),
 
     // One-tap curated look: applies the preset's whole combination at once.
     // Never touches the user's light/dark theme preference.
@@ -2129,7 +2701,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       const preset = THEME_PRESETS.find((p) => p.id === presetId);
       if (!preset) return;
       const st = preset.settings;
-      set((s) => ({
+      setAppearance({
         nodeStyle: st.nodeStyle,
         edgeStyle: st.edgeStyle,
         edgeWidth: st.edgeWidth,
@@ -2139,8 +2711,7 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
         rainbowBranches: st.rainbowBranches,
         nodeTint: st.nodeTint,
         canvasBg: st.canvasBg,
-        revision: s.revision + 1,
-      }));
+      });
       const isDark =
         typeof document !== "undefined" &&
         document.documentElement.classList.contains("dark");
@@ -2152,30 +2723,25 @@ export const useMindMapStore = create<MindMapState>((set, get) => {
       );
     },
 
-    setNodeTint: (nodeTint) =>
-      set((s) => ({ nodeTint, revision: s.revision + 1 })),
-    setCanvasBg: (canvasBg) =>
-      set((s) => ({ canvasBg, revision: s.revision + 1 })),
-    setRainbowBranches: (rainbowBranches) =>
-      set((s) => ({ rainbowBranches, revision: s.revision + 1 })),
+    setNodeTint: (nodeTint) => setAppearance({ nodeTint }),
+    setCanvasBg: (canvasBg) => setAppearance({ canvasBg }),
+    setRainbowBranches: (rainbowBranches) => setAppearance({ rainbowBranches }),
     setAccent: (accent) => {
       applyAccentAttr(accent);
-      set((s) => ({ accent, revision: s.revision + 1 }));
+      setAppearance({ accent });
     },
 
-    setLevelFontSize: (level, size) =>
-      set((s) => {
-        const clamped = Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, size));
-        const next = [...s.levelFontSizes];
-        next[level] = clamped;
-        return { levelFontSizes: next, revision: s.revision + 1 };
-      }),
+    setLevelFontSize: (level, size) => {
+      const clamped = Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, size));
+      const next = [...get().levelFontSizes];
+      next[level] = clamped;
+      setAppearance({ levelFontSizes: next });
+    },
 
     resetLevelFontSizes: () =>
-      set((s) => ({
+      setAppearance({
         levelFontSizes: [...DEFAULT_LEVEL_FONT_SIZES],
-        revision: s.revision + 1,
-      })),
+      }),
 
     toggleSidebar: () =>
       set((s) => ({
